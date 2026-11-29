@@ -424,6 +424,8 @@ class RestaurantOut(BaseModel):
     # Refused by a moderator (only listed to its creator), with the reason
     is_rejected: bool = False
     rejection_reason: Optional[str] = None
+    # Set once deleted (or refused)
+    date_deleted: Optional[datetime] = None
     # Why moderators put it aside (moderators only)
     validation_issue: Optional[str] = None
     # Put aside and contacted since (moderators and its creator only)
@@ -518,3 +520,8 @@ class RestaurantFilters(BaseModel):
     validation_issue__isnull: Optional[bool] = None
     contacted: Optional[bool] = None
     created_by: Optional[int] = None
+    # Without wildcards: the places at the same address (case-insensitive)
+    address__ilike: Optional[str] = None
+    city__ilike: Optional[str] = None
+    # False: the deleted ones only (left out by default)
+    date_deleted__isnull: Optional[bool] = None
