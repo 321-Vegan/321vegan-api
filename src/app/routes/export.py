@@ -32,6 +32,23 @@ def map_status_to_export_format(status: ProductStatus) -> str:
     return mapping.get(status, "N")
 
 
+# Product states in the app's SQLite database.
+EXPORTED_STATES = [
+    ProductState.PUBLISHED,
+    ProductState.NEED_CONTACT,
+    ProductState.WAITING_REPLY,
+    ProductState.TO_INVESTIGATE,
+]
+
+
+def export_status(product: Product) -> str:
+    """The product's status letter in the app's database: a cosmetic to
+    investigate is always maybe vegan (awaiting an answer)."""
+    if product.state == ProductState.TO_INVESTIGATE:
+        return "M"
+    return map_status_to_export_format(product.status)
+
+
 def extract_brand_name(product: Product) -> Optional[str]:
     """Extract brand name from product - either from brand relationship or description."""
     if product.brand:
@@ -204,15 +221,11 @@ async def export_products_to_sqlite(
         # Clear existing data
         sqlite_cursor.execute("DELETE FROM products")
 
-        # Query published products with their brands.
-        # Only these states are exported - TO_INVESTIGATE (and other
-        # in-progress states) are intentionally excluded.
+        # Query published products with their brands. Cosmetics to
+        # investigate are exported as maybe vegan, shown as awaiting an
+        # answer; other in-progress states are excluded.
         published_products = db.query(Product).filter(
-            Product.state.in_([
-                ProductState.PUBLISHED,
-                ProductState.NEED_CONTACT,
-                ProductState.WAITING_REPLY
-            ])
+            Product.state.in_(EXPORTED_STATES)
         ).all()
 
         # Export brands first
@@ -234,7 +247,7 @@ async def export_products_to_sqlite(
             if not product.brand_id and product.description:
                 brand = product.description.strip()
 
-            status = map_status_to_export_format(product.status)
+            status = export_status(product)
             biodynamie = "Y" if product.biodynamic else None
             problem = product.problem_description if product.status == ProductStatus.NON_VEGAN else None
 
@@ -286,13 +299,8 @@ async def get_export_statistics(
 
     try:
         # Query published products - matches the export filter above.
-        # TO_INVESTIGATE products are intentionally not exported.
         published_products = db.query(Product).filter(
-            Product.state.in_([
-                ProductState.PUBLISHED,
-                ProductState.NEED_CONTACT,
-                ProductState.WAITING_REPLY
-            ])
+            Product.state.in_(EXPORTED_STATES)
         ).all()
 
         # Calculate statistics
@@ -317,7 +325,7 @@ async def get_export_statistics(
                 continue
 
             # Count by status
-            status_key = map_status_to_export_format(product.status)
+            status_key = export_status(product)
             status_counts[status_key] = status_counts.get(status_key, 0) + 1
 
             # Count biodynamic
@@ -332,7 +340,7 @@ async def get_export_statistics(
             "total_products": total_products,
             "exportable_products": products_with_ean,
             "skipped_products": total_products - products_with_ean,
-            "included_states": ["PUBLISHED", "NEED_CONTACT", "WAITING_REPLY"],
+            "included_states": [state.value for state in EXPORTED_STATES],
             "brand_statistics": {
                 "unique_brands_in_export": len(unique_brand_ids),
                 "products_with_brand_id": products_with_brand_id,

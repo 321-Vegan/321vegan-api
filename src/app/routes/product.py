@@ -10,14 +10,30 @@ from app.crud.product import brand_contact_clause
 from app.crud.user import user_crud
 from app.database.db import get_db
 from app.log import get_logger
-from app.models import Product, ProductLock, User
-from app.models.product import ProductState
+from app.models import ApiClient, Product, ProductLock, User
+from app.models.product import ProductState, ProductStatus
 from app.schemas.product import ProductCreate, ProductOut, ProductUpdate, ProductOutPaginated, ProductOutCount, ProductFilters, ProductFile, ProductBrandAnswerFile, ProductEditOut, ProductLockOut
 from app.services.s3_file_manager import s3_file_manager
 
 log = get_logger(__name__)
 
 router = APIRouter()
+
+
+def product_for_app(product: Product) -> ProductOut:
+    """The product as the mobile app reads it (API key, no user).
+
+    The app only keeps a product whose state is in the SQLite export and
+    shows any other one as unknown. A cosmetic to investigate is shown like
+    a product waiting for the brand's reply: maybe vegan, to contact.
+    """
+    product_out = ProductOut.model_validate(product, from_attributes=True)
+    if product.state != ProductState.TO_INVESTIGATE:
+        return product_out
+    return product_out.model_copy(update={
+        "state": ProductState.NEED_CONTACT.value,
+        "status": ProductStatus.MAYBE_VEGAN.value,
+    })
 
 
 def _lock_out(lock: ProductLock) -> ProductLockOut:
@@ -207,8 +223,12 @@ def fetch_product_history(
     return product_crud.get_history(db, id)
 
 
-@router.get("/ean/{ean}", response_model=ProductOut, status_code=status.HTTP_200_OK, dependencies=[Depends(get_current_active_user_or_client)])
-def fetch_product_by_ean(ean: str, db: Session = Depends(get_db)):
+@router.get("/ean/{ean}", response_model=ProductOut, status_code=status.HTTP_200_OK)
+def fetch_product_by_ean(
+    ean: str,
+    db: Session = Depends(get_db),
+    caller: User | ApiClient = Depends(get_current_active_user_or_client),
+):
     """
     Fetches a product from the database based on the provided ean.
 
@@ -231,6 +251,8 @@ def fetch_product_by_ean(ean: str, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Product with ean {ean} not found"
         )
+    if isinstance(caller, ApiClient):
+        return product_for_app(product)
     return product
 
 
