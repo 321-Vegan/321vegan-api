@@ -4,7 +4,12 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
+import appstoreserverlibrary.signed_data_verifier
+import requests
+from appstoreserverlibrary.api_client import AppStoreServerAPIClient
 from appstoreserverlibrary.models.Status import Status as AppleStatus
+from appstoreserverlibrary.signed_data_verifier import VerificationException, VerificationStatus
+from google.oauth2 import service_account
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
@@ -12,7 +17,7 @@ from sqlalchemy.pool import StaticPool
 from app.database.base_class import Base
 from app.models import Subscription, SubscriptionEvent, User
 from app.models.subscription import SubscriptionEventType, SubscriptionPlatform, SubscriptionStatus
-from app.services.subscription_service import subscription_service as service
+from app.services.subscription_service import APPLE_HTTP_TIMEOUT_SECONDS, subscription_service as service
 
 NOW = datetime.now(timezone.utc)
 PAST = NOW - timedelta(days=30)
@@ -63,20 +68,21 @@ class AppleVerificationTests(SubscriptionTestCase):
         self.transactions = {}
         self.statuses = None  # (AppleStatus, signed key of the latest transaction) or None = API failure
 
-        client = mock.Mock()
-        client.get_transaction_info.side_effect = lambda tx_id: SimpleNamespace(signedTransactionInfo=tx_id)
-        client.get_all_subscription_statuses.side_effect = self.fake_statuses
-        verifier = mock.Mock()
-        verifier.verify_and_decode_signed_transaction.side_effect = self.transactions.__getitem__
+        self.client = mock.Mock()
+        self.client.get_transaction_info.side_effect = lambda tx_id: SimpleNamespace(signedTransactionInfo=tx_id)
+        self.client.get_all_subscription_statuses.side_effect = self.fake_statuses
+        self.verifier = mock.Mock()
+        self.verifier.verify_and_decode_signed_transaction.side_effect = self.transactions.__getitem__
 
+        self.patched = {}
         for target, value in (
             ("_read_apple_private_key", b"key"),
             ("_load_apple_root_certificates", [b"cert"]),
-            ("_apple_client", client),
-            ("_apple_verifier", verifier),
+            ("_apple_client", self.client),
+            ("_apple_verifier", self.verifier),
         ):
             patcher = mock.patch.object(type(service), target, return_value=value)
-            patcher.start()
+            self.patched[target] = patcher.start()
             self.addCleanup(patcher.stop)
 
     def fake_statuses(self, original_transaction_id):
@@ -140,6 +146,65 @@ class AppleVerificationTests(SubscriptionTestCase):
             with self.subTest(tx_id=tx_id):
                 self.transaction(tx_id, expires, revoked=revoked)
                 self.assertEqual(self.verify(tx_id).status, expected)
+
+    def test_diagnostics_reuses_one_apple_verifier_per_run(self):
+        # The verifier caches its OCSP checks: a new one per subscription
+        # meant two extra calls to Apple each time.
+        for i in range(3):
+            self.add_subscription(
+                platform=SubscriptionPlatform.APPLE, original_transaction_id=f"orig-{i}",
+                product_id="supporter_monthly", status=SubscriptionStatus.ACTIVE,
+                expires_at=FUTURE.replace(tzinfo=None),
+            )
+        self.transaction("tx-latest", FUTURE)
+        self.statuses = (AppleStatus.ACTIVE, "tx-latest")
+
+        issues = service.run_subscription_diagnostics(self.db)
+
+        self.assertEqual(issues, [])
+        self.assertEqual(self.client.get_all_subscription_statuses.call_count, 3)
+        self.assertEqual(self.patched["_apple_verifier"].call_count, 2)  # production + sandbox
+        self.assertEqual(self.patched["_apple_client"].call_count, 2)
+
+    def test_webhook_retried_when_apple_unreachable_but_not_on_bad_signature(self):
+        def unreachable(_payload):
+            try:
+                raise requests.Timeout("ocsp.apple.com")
+            except requests.Timeout as e:
+                raise VerificationException(VerificationStatus.VERIFICATION_FAILURE) from e
+
+        self.verifier.verify_and_decode_notification.side_effect = unreachable
+        with self.assertRaises(VerificationException):
+            service.process_apple_webhook("payload", self.db)
+
+        self.verifier.verify_and_decode_notification.side_effect = VerificationException(
+            VerificationStatus.VERIFICATION_FAILURE
+        )
+        self.assertFalse(service.process_apple_webhook("payload", self.db))
+
+
+class NetworkSetupTests(unittest.TestCase):
+    def test_apple_library_http_calls_get_a_default_timeout(self):
+        # The constructor needs a real signing key; the HTTP call doesn't.
+        client = AppStoreServerAPIClient.__new__(AppStoreServerAPIClient)
+        with mock.patch.object(requests, "request") as sent:
+            client._execute_request("GET", "https://example.com", {}, {}, None)
+        self.assertEqual(sent.call_args.kwargs["timeout"], APPLE_HTTP_TIMEOUT_SECONDS)
+
+        with mock.patch.object(requests, "post") as sent:
+            appstoreserverlibrary.signed_data_verifier.requests.post("https://ocsp.example.com", data=b"")
+        self.assertEqual(sent.call_args.kwargs["timeout"], APPLE_HTTP_TIMEOUT_SECONDS)
+
+    def test_google_credentials_loaded_once_per_process(self):
+        cls = type(service)
+        cls._google_credentials = None
+        self.addCleanup(setattr, cls, "_google_credentials", None)
+        with mock.patch.object(service_account.Credentials, "from_service_account_file") as load, \
+                mock.patch("app.services.subscription_service.build") as build:
+            cls._build_android_publisher_service()
+            cls._build_android_publisher_service()
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual(build.call_count, 2)
 
 
 class GoogleTests(SubscriptionTestCase):

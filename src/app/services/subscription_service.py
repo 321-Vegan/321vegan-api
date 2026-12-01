@@ -2,6 +2,9 @@ import json
 from datetime import datetime, timezone
 from typing import Optional
 
+import appstoreserverlibrary.api_client
+import appstoreserverlibrary.signed_data_verifier
+import requests
 from appstoreserverlibrary.api_client import AppStoreServerAPIClient
 from appstoreserverlibrary.models.Environment import Environment
 from appstoreserverlibrary.models.Status import Status as AppleStatus
@@ -60,6 +63,45 @@ DIAGNOSTICS_EXPIRY_DRIFT_TOLERANCE_SECONDS = 60
 # Google API responses that mean "this token/product isn't a valid purchase" --
 # permanent, retrying won't help.
 GOOGLE_INVALID_TOKEN_STATUSES = {400, 404}
+
+
+APPLE_HTTP_TIMEOUT_SECONDS = 15
+
+
+class _RequestsWithDefaultTimeout:
+    """
+    Stand-in for the `requests` module inside Apple's library. Its HTTP
+    calls (App Store Server API requests and certificate OCSP checks) set
+    no timeout and it exposes no setting for one, so a single stuck
+    connection would block a webhook, /verify or a whole diagnostics run
+    indefinitely.
+    """
+
+    def __getattr__(self, name):
+        return getattr(requests, name)
+
+    @staticmethod
+    def request(*args, **kwargs):
+        kwargs.setdefault("timeout", APPLE_HTTP_TIMEOUT_SECONDS)
+        return requests.request(*args, **kwargs)
+
+    @staticmethod
+    def post(*args, **kwargs):
+        kwargs.setdefault("timeout", APPLE_HTTP_TIMEOUT_SECONDS)
+        return requests.post(*args, **kwargs)
+
+
+appstoreserverlibrary.api_client.requests = _RequestsWithDefaultTimeout()
+appstoreserverlibrary.signed_data_verifier.requests = _RequestsWithDefaultTimeout()
+
+
+def _is_network_error(exc: Optional[BaseException]) -> bool:
+    """Whether exc was caused by a failed HTTP call (Apple's library wraps those)."""
+    while exc is not None:
+        if isinstance(exc, requests.RequestException):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def _from_apple_ms(timestamp_ms: Optional[int]) -> Optional[datetime]:
@@ -200,16 +242,23 @@ class SubscriptionService:
         original_tx_id = None
         try:
             notification = None
+            network_error = None
             root_certs = self._load_apple_root_certificates()
             for environment in (Environment.PRODUCTION, Environment.SANDBOX):
                 try:
                     verifier = self._apple_verifier(root_certs, environment)
                     notification = verifier.verify_and_decode_notification(signed_payload)
                     break
-                except Exception:
+                except Exception as e:
+                    if _is_network_error(e):
+                        network_error = e
                     continue
 
             if not notification:
+                if network_error:
+                    # Apple was unreachable for the certificate check: not
+                    # a bad signature, so fail and let Apple retry delivery.
+                    raise network_error
                 log.error("Apple webhook: could not verify notification in any environment")
                 return False
             notification_type = notification.notificationType
@@ -276,13 +325,21 @@ class SubscriptionService:
     # Google Play Developer API
     # ──────────────────────────────────────────────
 
-    @staticmethod
-    def _build_android_publisher_service():
-        credentials = service_account.Credentials.from_service_account_file(
-            settings.GOOGLE_SERVICE_ACCOUNT_PATH,
-            scopes=["https://www.googleapis.com/auth/androidpublisher"],
-        )
-        return build("androidpublisher", "v3", credentials=credentials)
+    # Kept for the life of the process: the credentials hold the OAuth
+    # token (valid ~1h, refreshed automatically when it expires), which
+    # would otherwise be fetched again before every single Google call.
+    _google_credentials = None
+
+    @classmethod
+    def _build_android_publisher_service(cls):
+        if cls._google_credentials is None:
+            cls._google_credentials = service_account.Credentials.from_service_account_file(
+                settings.GOOGLE_SERVICE_ACCOUNT_PATH,
+                scopes=["https://www.googleapis.com/auth/androidpublisher"],
+            )
+        # A fresh client each call (cheap: the API description ships with
+        # the library) since its HTTP connection isn't thread-safe.
+        return build("androidpublisher", "v3", credentials=cls._google_credentials)
 
     def acknowledge_google_purchase(self, purchase_token: str, product_id: str) -> bool:
         """
@@ -619,10 +676,16 @@ class SubscriptionService:
         # includes an online OCSP check)
         db.close()
 
+        # One Apple client/verifier per environment for the whole run: the
+        # verifier caches its certificate (OCSP) checks for 15 minutes, so
+        # reusing it saves two calls to Apple per subscription.
+        apple_contexts = None
         issues = []
         for sub in candidates:
             if sub.platform == SubscriptionPlatform.APPLE:
-                live = self._get_apple_live_status(sub.original_transaction_id)
+                if apple_contexts is None:
+                    apple_contexts = self._apple_contexts()
+                live = self._get_apple_live_status(sub.original_transaction_id, apple_contexts)
             elif sub.platform == SubscriptionPlatform.GOOGLE:
                 if not sub.purchase_token:
                     issues.append(self._diagnostic_issue(sub, "missing_purchase_token"))
@@ -669,19 +732,24 @@ class SubscriptionService:
             "live_expires_at": live_expires_at.isoformat() if live_expires_at else None,
         }
 
-    def _get_apple_live_status(self, original_transaction_id: str) -> Optional[dict]:
-        """Apple's current status for one subscription, trying PRODUCTION then SANDBOX."""
+    def _apple_contexts(self) -> list[tuple[AppStoreServerAPIClient, SignedDataVerifier]]:
+        """(client, verifier) for PRODUCTION then SANDBOX; empty without a private key."""
         private_key = self._read_apple_private_key()
         if not private_key:
-            return None
+            return []
         root_certs = self._load_apple_root_certificates()
+        return [
+            (self._apple_client(private_key, environment), self._apple_verifier(root_certs, environment))
+            for environment in (Environment.PRODUCTION, Environment.SANDBOX)
+        ]
 
-        for environment in (Environment.PRODUCTION, Environment.SANDBOX):
-            latest = self._get_apple_latest_transaction(
-                self._apple_client(private_key, environment),
-                self._apple_verifier(root_certs, environment),
-                original_transaction_id,
-            )
+    def _get_apple_live_status(
+        self, original_transaction_id: str,
+        apple_contexts: list[tuple[AppStoreServerAPIClient, SignedDataVerifier]],
+    ) -> Optional[dict]:
+        """Apple's current status for one subscription, trying PRODUCTION then SANDBOX."""
+        for client, verifier in apple_contexts:
+            latest = self._get_apple_latest_transaction(client, verifier, original_transaction_id)
             if latest:
                 return {
                     "status": latest["status"],
