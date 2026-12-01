@@ -27,11 +27,13 @@ class ShopReviewCreate(BaseModel):
     rating: int = Field(..., ge=1, le=5)
     comment: Optional[str] = None
     user_id: Optional[int] = None
+    status: Optional[ShopReviewStatus] = None
 
 
 class ShopReviewUpdate(BaseModel):
     rating: Optional[int] = Field(None, ge=1, le=5)
     comment: Optional[str] = None
+    status: Optional[ShopReviewStatus] = None
 
 
 class ShopReviewStatusUpdate(BaseModel):

@@ -28,6 +28,19 @@ log = get_logger(__name__)
 router = APIRouter(dependencies=[Depends(get_current_active_user)])
 
 
+def _clean_comment(comment: Optional[str]) -> Optional[str]:
+    """Strip the comment and turn an empty one into None."""
+    if comment is None:
+        return None
+    comment = comment.strip()
+    return comment or None
+
+
+def _status_for_comment(comment: Optional[str]) -> ShopReviewStatus:
+    """A rating without comment has nothing to moderate: approve it directly."""
+    return ShopReviewStatus.PENDING if comment else ShopReviewStatus.APPROVED
+
+
 @router.get(
     "/count",
     response_model=Optional[ShopReviewOutCount],
@@ -73,6 +86,9 @@ def create_review(
     """
     Create a shop review. One review per user per shop.
 
+    A review with a comment is pending until moderated, a rating
+    without comment is approved directly.
+
     Parameters:
         review_in (ShopReviewCreate): The review data.
         db (Session): The database session.
@@ -88,6 +104,8 @@ def create_review(
         )
 
     review_in.user_id = current_user.id
+    review_in.comment = _clean_comment(review_in.comment)
+    review_in.status = _status_for_comment(review_in.comment)
     try:
         review = shop_review_crud.create(db, review_in)
     except IntegrityError:
@@ -207,7 +225,9 @@ def update_review(
     current_user: User = Depends(get_current_active_user),
 ) -> ShopReviewOut:
     """
-    Update a shop review. Resets status to pending for re-moderation.
+    Update a shop review. A changed comment goes back to moderation
+    (or is approved directly when removed); a changed rating alone keeps
+    the current status.
 
     Parameters:
         id (int): The review ID.
@@ -228,8 +248,16 @@ def update_review(
             status_code=status.HTTP_403_FORBIDDEN, detail="You can only edit your own reviews"
         )
 
-    dict_review_update = review_in.model_dump()
-    dict_review_update['status'] = ShopReviewStatus.PENDING
+    dict_review_update = review_in.model_dump(exclude_unset=True)
+    dict_review_update.pop("status", None)
+    if dict_review_update.get("rating", 0) is None:
+        # The rating is required, it cannot be cleared
+        dict_review_update.pop("rating")
+    if "comment" in dict_review_update:
+        comment = _clean_comment(dict_review_update["comment"])
+        dict_review_update["comment"] = comment
+        if comment != review.comment:
+            dict_review_update["status"] = _status_for_comment(comment)
     review_update = ShopReviewUpdate(
         **dict_review_update,
     )
