@@ -1,0 +1,248 @@
+"""Subscription verification and webhooks, with Apple/Google APIs faked (no network)."""
+import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest import mock
+
+from appstoreserverlibrary.models.Status import Status as AppleStatus
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from app.database.base_class import Base
+from app.models import Subscription, SubscriptionEvent, User
+from app.models.subscription import SubscriptionEventType, SubscriptionPlatform, SubscriptionStatus
+from app.services.subscription_service import subscription_service as service
+
+NOW = datetime.now(timezone.utc)
+PAST = NOW - timedelta(days=30)
+FUTURE = NOW + timedelta(days=30)
+
+
+def ms(dt):
+    return int(dt.timestamp() * 1000)
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class SubscriptionTestCase(unittest.TestCase):
+    def setUp(self):
+        engine = create_engine(
+            "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False},
+        )
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine, tables=[
+            User.__table__, Subscription.__table__, SubscriptionEvent.__table__,
+        ])
+        self.db = Session(engine, autoflush=False)
+        self.addCleanup(self.db.close)
+        self.user = User(nickname="owner", email="owner@example.com", password="test", is_active=True)
+        self.db.add(self.user)
+        self.db.commit()
+
+    def add_subscription(self, **fields):
+        subscription = Subscription(user_id=self.user.id, **fields)
+        self.db.add(subscription)
+        self.db.commit()
+        return subscription
+
+    def events(self, subscription):
+        return [
+            e.event_type for e in
+            self.db.query(SubscriptionEvent).filter_by(subscription_id=subscription.id).order_by(SubscriptionEvent.id)
+        ]
+
+
+class AppleVerificationTests(SubscriptionTestCase):
+    """Signed payloads are faked as plain keys into self.transactions."""
+
+    def setUp(self):
+        super().setUp()
+        self.transactions = {}
+        self.statuses = None  # (AppleStatus, signed key of the latest transaction) or None = API failure
+
+        client = mock.Mock()
+        client.get_transaction_info.side_effect = lambda tx_id: SimpleNamespace(signedTransactionInfo=tx_id)
+        client.get_all_subscription_statuses.side_effect = self.fake_statuses
+        verifier = mock.Mock()
+        verifier.verify_and_decode_signed_transaction.side_effect = self.transactions.__getitem__
+
+        for target, value in (
+            ("_read_apple_private_key", b"key"),
+            ("_load_apple_root_certificates", [b"cert"]),
+            ("_apple_client", client),
+            ("_apple_verifier", verifier),
+        ):
+            patcher = mock.patch.object(type(service), target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_statuses(self, original_transaction_id):
+        if self.statuses is None:
+            raise RuntimeError("Apple unavailable")
+        status, latest = self.statuses
+        item = SimpleNamespace(
+            status=status, originalTransactionId=original_transaction_id, signedTransactionInfo=latest,
+        )
+        return SimpleNamespace(data=[SimpleNamespace(lastTransactions=[item])])
+
+    def transaction(self, tx_id, expires, product="supporter_monthly", revoked=False):
+        self.transactions[tx_id] = SimpleNamespace(
+            originalTransactionId="orig-1", transactionId=tx_id, productId=product,
+            expiresDate=ms(expires), revocationDate=ms(NOW) if revoked else None,
+        )
+
+    def verify(self, tx_id):
+        return service.process_verification(
+            self.db, self.user.id, SubscriptionPlatform.APPLE,
+            transaction_id=tx_id, purchase_token=None, product_id="supporter_monthly",
+        )
+
+    def test_restoring_an_expired_subscription_does_not_reactivate_it(self):
+        existing = self.add_subscription(
+            platform=SubscriptionPlatform.APPLE, original_transaction_id="orig-1",
+            product_id="supporter_monthly", status=SubscriptionStatus.EXPIRED, expires_at=PAST,
+        )
+        self.transaction("tx-old", PAST)
+        self.statuses = (AppleStatus.EXPIRED, "tx-old")
+
+        subscription = self.verify("tx-old")
+
+        self.assertEqual(subscription.id, existing.id)
+        self.assertEqual(subscription.status, SubscriptionStatus.EXPIRED)
+        self.assertEqual(self.events(subscription), [SubscriptionEventType.EXPIRY])
+        self.assertFalse(self.user.is_premium)
+
+    def test_old_transaction_takes_latest_state_from_apple(self):
+        # A restore replays old transactions; Apple's status endpoint knows
+        # the subscription has since renewed onto a higher tier.
+        self.transaction("tx-old", PAST)
+        self.transaction("tx-latest", FUTURE, product="supporter_tier1_monthly")
+        self.statuses = (AppleStatus.ACTIVE, "tx-latest")
+
+        subscription = self.verify("tx-old")
+
+        self.assertEqual(subscription.status, SubscriptionStatus.ACTIVE)
+        self.assertEqual(subscription.transaction_id, "tx-latest")
+        self.assertEqual(subscription.product_id, "supporter_tier1_monthly")
+        self.assertLess(abs(subscription.expires_at - FUTURE.replace(tzinfo=None)), timedelta(seconds=1))
+        self.assertEqual(self.user.supporter, 1)
+
+    def test_falls_back_to_transaction_dates_when_status_unavailable(self):
+        self.statuses = None
+        for tx_id, expires, revoked, expected in (
+            ("tx-expired", PAST, False, SubscriptionStatus.EXPIRED),
+            ("tx-refunded", FUTURE, True, SubscriptionStatus.CANCELLED),
+            ("tx-current", FUTURE, False, SubscriptionStatus.ACTIVE),
+        ):
+            with self.subTest(tx_id=tx_id):
+                self.transaction(tx_id, expires, revoked=revoked)
+                self.assertEqual(self.verify(tx_id).status, expected)
+
+
+class GoogleTests(SubscriptionTestCase):
+    def setUp(self):
+        super().setUp()
+        self.purchases = {}  # token -> subscriptionsv2 response
+        publisher = mock.MagicMock()
+        publisher.purchases().subscriptionsv2().get.side_effect = (
+            lambda packageName, token: mock.Mock(execute=lambda: self.purchases[token])
+        )
+        patcher = mock.patch.object(type(service), "_build_android_publisher_service", return_value=publisher)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def purchase(self, token, state="SUBSCRIPTION_STATE_ACTIVE", expires=FUTURE,
+                 product="supporter_monthly", linked=None):
+        self.purchases[token] = {
+            "subscriptionState": state,
+            "lineItems": [{"productId": product, "expiryTime": iso(expires)}],
+            **({"linkedPurchaseToken": linked} if linked else {}),
+        }
+
+    def verify(self, token, product="supporter_monthly"):
+        return service.process_verification(
+            self.db, self.user.id, SubscriptionPlatform.GOOGLE,
+            transaction_id=None, purchase_token=token, product_id=product,
+        )
+
+    def webhook(self, token, notification_type):
+        return service.process_google_webhook({"subscriptionNotification": {
+            "purchaseToken": token, "notificationType": notification_type, "subscriptionId": "supporter_monthly",
+        }}, self.db)
+
+    def test_verifying_an_expired_token_does_not_mark_it_active(self):
+        self.purchase("tok-A", state="SUBSCRIPTION_STATE_EXPIRED", expires=PAST)
+        self.assertEqual(self.verify("tok-A").status, SubscriptionStatus.EXPIRED)
+
+    def test_upgrade_chain_stays_on_one_row_with_current_token_and_product(self):
+        self.purchase("tok-A")
+        first = self.verify("tok-A")
+
+        self.purchase("tok-A", state="SUBSCRIPTION_STATE_EXPIRED", expires=PAST)
+        self.purchase("tok-B", product="supporter_tier1_monthly", linked="tok-A")
+        self.verify("tok-B", product="supporter_tier1_monthly")
+
+        self.purchase("tok-B", state="SUBSCRIPTION_STATE_EXPIRED", expires=PAST)
+        self.purchase("tok-C", product="supporter_tier2_monthly", linked="tok-B")
+        self.verify("tok-C", product="supporter_tier2_monthly")
+
+        self.assertEqual(self.db.query(Subscription).count(), 1)
+        self.db.refresh(first)
+        self.assertEqual(first.purchase_token, "tok-C")
+        self.assertEqual(first.product_id, "supporter_tier2_monthly")
+        self.assertEqual(first.status, SubscriptionStatus.ACTIVE)
+
+    def test_late_notification_for_replaced_token_is_ignored(self):
+        self.purchase("tok-A")
+        subscription = self.verify("tok-A")
+        self.purchase("tok-A", state="SUBSCRIPTION_STATE_EXPIRED", expires=PAST)
+        self.purchase("tok-B", linked="tok-A")
+        self.verify("tok-B")
+
+        # Google expires the replaced purchase and notifies for it.
+        self.assertTrue(self.webhook("tok-A", 13))
+
+        self.db.refresh(subscription)
+        self.assertEqual(subscription.purchase_token, "tok-B")
+        self.assertEqual(subscription.status, SubscriptionStatus.ACTIVE)
+
+    def test_stale_token_verified_after_upgrade_leaves_row_unchanged(self):
+        self.purchase("tok-A")
+        self.verify("tok-A")
+        self.purchase("tok-A", state="SUBSCRIPTION_STATE_EXPIRED", expires=PAST)
+        self.purchase("tok-B", linked="tok-A")
+        self.verify("tok-B")
+
+        subscription = self.verify("tok-A")  # e.g. a stuck pending receipt
+
+        self.assertEqual(subscription.purchase_token, "tok-B")
+        self.assertEqual(subscription.status, SubscriptionStatus.ACTIVE)
+
+    def test_webhook_status_comes_from_live_state_not_notification_type(self):
+        self.purchase("tok-A")
+        subscription = self.verify("tok-A")
+        self.purchase("tok-A", state="SUBSCRIPTION_STATE_EXPIRED", expires=PAST)
+
+        self.webhook("tok-A", 13)  # EXPIRED
+        self.webhook("tok-A", 2)   # RENEWED, redelivered late
+
+        self.db.refresh(subscription)
+        self.assertEqual(subscription.status, SubscriptionStatus.EXPIRED)
+        self.assertEqual(
+            self.events(subscription),
+            [SubscriptionEventType.INITIAL_PURCHASE, SubscriptionEventType.EXPIRY, SubscriptionEventType.RENEWAL],
+        )
+
+    def test_webhook_picks_up_new_token_before_client_verifies_it(self):
+        self.purchase("tok-A")
+        subscription = self.verify("tok-A")
+        self.purchase("tok-B", product="supporter_tier1_monthly", linked="tok-A")
+
+        self.assertTrue(self.webhook("tok-B", 4))  # PURCHASED
+
+        self.db.refresh(subscription)
+        self.assertEqual(subscription.purchase_token, "tok-B")
+        self.assertEqual(subscription.product_id, "supporter_tier1_monthly")

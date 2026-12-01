@@ -44,12 +44,26 @@ GOOGLE_STATE_MAP = {
     "SUBSCRIPTION_STATE_EXPIRED": SubscriptionStatus.EXPIRED,
 }
 
+# Event logged when /verify updates a subscription we already know, by the
+# status the store now reports for it.
+STATUS_EVENT_TYPES = {
+    SubscriptionStatus.ACTIVE: SubscriptionEventType.RENEWAL,
+    SubscriptionStatus.GRACE_PERIOD: SubscriptionEventType.GRACE_PERIOD,
+    SubscriptionStatus.PAUSED: SubscriptionEventType.PAUSED,
+    SubscriptionStatus.EXPIRED: SubscriptionEventType.EXPIRY,
+    SubscriptionStatus.CANCELLED: SubscriptionEventType.REFUND,
+}
+
 # A drift in expires_at smaller than this is not worth flagging (clock/rounding noise).
 DIAGNOSTICS_EXPIRY_DRIFT_TOLERANCE_SECONDS = 60
 
 # Google API responses that mean "this token/product isn't a valid purchase" --
 # permanent, retrying won't help.
 GOOGLE_INVALID_TOKEN_STATUSES = {400, 404}
+
+
+def _from_apple_ms(timestamp_ms: Optional[int]) -> Optional[datetime]:
+    return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc) if timestamp_ms else None
 
 
 class GoogleVerificationTransientError(Exception):
@@ -87,49 +101,89 @@ class SubscriptionService:
         return None
 
     def _try_apple_verification(self, transaction_id: str, environment) -> Optional[dict]:
-        """Attempt Apple transaction verification against a specific environment."""
+        """
+        Attempt Apple transaction verification against a specific environment.
+
+        The returned status/expiry/product describe the subscription as it is
+        now, not the transaction the client sent: that one may be long
+        expired (a restore replays the whole purchase history), and trusting
+        it would mark a lapsed subscription active again.
+        """
         try:
             private_key = self._read_apple_private_key()
             if not private_key:
                 log.error("Apple private key not configured")
                 return None
 
-            client = AppStoreServerAPIClient(
-                signing_key=private_key,
-                key_id=settings.APPLE_KEY_ID,
-                issuer_id=settings.APPLE_ISSUER_ID,
-                bundle_id=settings.APPLE_BUNDLE_ID,
-                environment=environment,
-            )
-
+            client = self._apple_client(private_key, environment)
             transaction_info = client.get_transaction_info(transaction_id)
 
-            root_certs = self._load_apple_root_certificates()
-            verifier = SignedDataVerifier(
-                root_certificates=root_certs,
-                enable_online_checks=True,
-                environment=environment,
-                bundle_id=settings.APPLE_BUNDLE_ID,
-                app_apple_id=settings.APPLE_APP_ID,
-            )
-
+            verifier = self._apple_verifier(self._load_apple_root_certificates(), environment)
             decoded = verifier.verify_and_decode_signed_transaction(
                 transaction_info.signedTransactionInfo
             )
-
-            return {
-                "original_transaction_id": decoded.originalTransactionId,
-                "transaction_id": decoded.transactionId,
-                "product_id": decoded.productId,
-                "expires_date": datetime.fromtimestamp(
-                    decoded.expiresDate / 1000, tz=timezone.utc
-                ) if decoded.expiresDate else None,
-                "raw": {"signedTransactionInfo": transaction_info.signedTransactionInfo},
-            }
-
         except Exception as e:
             log.warning(f"Apple verification failed ({environment}): {str(e)}")
             return None
+
+        latest = self._get_apple_latest_transaction(client, verifier, decoded.originalTransactionId)
+        if latest:
+            transaction, status = latest["transaction"], latest["status"]
+        else:
+            log.warning(
+                f"Apple subscription status unavailable for {decoded.originalTransactionId}, "
+                "falling back to the verified transaction's own dates"
+            )
+            transaction, status = decoded, self._apple_status_from_transaction(decoded)
+
+        return {
+            "original_transaction_id": decoded.originalTransactionId,
+            "transaction_id": transaction.transactionId,
+            "product_id": transaction.productId,
+            "expires_date": _from_apple_ms(transaction.expiresDate),
+            "status": status,
+            "raw": {"signedTransactionInfo": transaction_info.signedTransactionInfo},
+        }
+
+    def _get_apple_latest_transaction(
+        self, client: AppStoreServerAPIClient, verifier: SignedDataVerifier, original_transaction_id: str,
+    ) -> Optional[dict]:
+        """
+        Apple's current status and latest transaction for one subscription
+        (GetAllSubscriptionStatuses), or None if Apple doesn't return it in
+        this client's environment.
+        """
+        try:
+            response = client.get_all_subscription_statuses(original_transaction_id)
+        except Exception as e:
+            log.debug(f"get_all_subscription_statuses failed for {original_transaction_id}: {e}")
+            return None
+
+        for group in response.data or []:
+            for item in group.lastTransactions or []:
+                if item.originalTransactionId != original_transaction_id:
+                    continue
+                try:
+                    decoded = verifier.verify_and_decode_signed_transaction(item.signedTransactionInfo)
+                except Exception as e:
+                    log.debug(f"could not decode transaction for {original_transaction_id}: {e}")
+                    continue
+                return {
+                    "transaction": decoded,
+                    "status": APPLE_STATUS_MAP.get(item.status) or self._apple_status_from_transaction(decoded),
+                    "raw_status": item.status.name if item.status else None,
+                }
+        return None
+
+    @staticmethod
+    def _apple_status_from_transaction(transaction) -> SubscriptionStatus:
+        """Best guess at a subscription's status from one of its transactions alone."""
+        if transaction.revocationDate:
+            return SubscriptionStatus.CANCELLED
+        expires_at = _from_apple_ms(transaction.expiresDate)
+        if expires_at and expires_at <= datetime.now(timezone.utc):
+            return SubscriptionStatus.EXPIRED
+        return SubscriptionStatus.ACTIVE
 
     def process_apple_webhook(self, signed_payload: str, db: Session) -> bool:
         """
@@ -149,13 +203,7 @@ class SubscriptionService:
             root_certs = self._load_apple_root_certificates()
             for environment in (Environment.PRODUCTION, Environment.SANDBOX):
                 try:
-                    verifier = SignedDataVerifier(
-                        root_certificates=root_certs,
-                        enable_online_checks=True,
-                        environment=environment,
-                        bundle_id=settings.APPLE_BUNDLE_ID,
-                        app_apple_id=settings.APPLE_APP_ID,
-                    )
+                    verifier = self._apple_verifier(root_certs, environment)
                     notification = verifier.verify_and_decode_notification(signed_payload)
                     break
                 except Exception:
@@ -194,15 +242,13 @@ class SubscriptionService:
             )
 
             if new_status:
-                expires_at = None
-                if transaction_info.expiresDate:
-                    expires_at = datetime.fromtimestamp(
-                        transaction_info.expiresDate / 1000, tz=timezone.utc
-                    )
                 subscription_crud.update_status(
                     db, subscription, new_status,
-                    expires_at=expires_at,
+                    expires_at=_from_apple_ms(transaction_info.expiresDate),
                     transaction_id=transaction_info.transactionId,
+                    # Upgrades/downgrades within the group keep the same
+                    # originalTransactionId but change the product.
+                    product_id=transaction_info.productId,
                 )
 
             if event_type:
@@ -282,20 +328,31 @@ class SubscriptionService:
                 token=purchase_token,
             ).execute()
 
-            # Extract the latest line item for expiry info
-            line_items = result.get("lineItems", [])
-            expiry_time = None
-            if line_items:
-                expiry_str = line_items[0].get("expiryTime")
-                if expiry_str:
-                    expiry_time = datetime.fromisoformat(expiry_str.replace("Z", "+00:00"))
+            # The line item carries the expiry and the product actually
+            # subscribed to (which changes on an upgrade/downgrade).
+            line_item = (result.get("lineItems") or [{}])[0]
+            expiry_str = line_item.get("expiryTime")
+            expiry_time = (
+                datetime.fromisoformat(expiry_str.replace("Z", "+00:00")) if expiry_str else None
+            )
+
+            state = result.get("subscriptionState")
+            status = GOOGLE_STATE_MAP.get(state)
+            if status is None:
+                log.warning(f"Google purchase in unhandled state {state}")
+
+            # Set when this purchase replaces an earlier one (upgrade,
+            # downgrade, resubscribe): the earlier purchase's token.
+            linked_token = result.get("linkedPurchaseToken")
 
             return {
-                "original_transaction_id": result.get("linkedPurchaseToken", purchase_token),
+                "original_transaction_id": linked_token or purchase_token,
+                "linked_purchase_token": linked_token,
                 "purchase_token": purchase_token,
-                "product_id": product_id,
+                "product_id": line_item.get("productId") or product_id,
                 "expires_date": expiry_time,
-                "subscription_state": result.get("subscriptionState"),
+                "subscription_state": state,
+                "status": status,
                 "raw": result,
             }
 
@@ -340,19 +397,31 @@ class SubscriptionService:
 
             original_tx_id = verified["original_transaction_id"]
             log.info(f"Google webhook: processing notification_type={notification_type} for original_transaction_id={original_tx_id}")
-            subscription = subscription_crud.get_by_original_transaction_id(db, original_tx_id)
+            subscription, is_current = self._find_google_subscription(
+                db, purchase_token, verified.get("linked_purchase_token")
+            )
             if not subscription:
                 log.warning(f"Google webhook: subscription not found for {original_tx_id}")
                 return False
-
-            event_type, new_status = self._map_google_notification(notification_type)
-
-            if new_status:
-                subscription_crud.update_status(
-                    db, subscription, new_status,
-                    expires_at=verified.get("expires_date"),
+            if not is_current:
+                log.info(
+                    f"Google webhook: token replaced by a newer purchase on subscription_id={subscription.id}, "
+                    f"ignoring notification_type={notification_type}"
                 )
+                return True
 
+            # Status comes from Google's live state, not from the notification
+            # type: Pub/Sub may redeliver or reorder messages, and a late
+            # RENEWED must not bring back a subscription Google now reports
+            # as expired. Replays therefore leave the status as it should be.
+            subscription_crud.update_status(
+                db, subscription, verified.get("status"),
+                expires_at=verified.get("expires_date"),
+                product_id=verified.get("product_id"),
+                purchase_token=purchase_token,
+            )
+
+            event_type = self._map_google_notification(notification_type)
             if event_type:
                 subscription_crud.create_event(
                     db, subscription.id, event_type,
@@ -366,6 +435,36 @@ class SubscriptionService:
                 f"Google webhook processing failed (original_transaction_id={original_tx_id}): {str(e)}"
             )
             raise
+
+    @staticmethod
+    def _find_google_subscription(
+        db: Session, purchase_token: str, linked_token: Optional[str],
+    ) -> tuple[Optional[Subscription], bool]:
+        """
+        Find the subscription a Google purchase token belongs to.
+
+        An upgrade, downgrade or resubscribe creates a new token whose
+        linkedPurchaseToken is the previous one, and the row then moves on
+        to the new token. Returns (subscription, is_current): is_current is
+        False when the row has already moved past this token, so its (now
+        expired) state must not overwrite the row's.
+        """
+        subscription = subscription_crud.get_by_purchase_token(db, purchase_token)
+        if subscription:
+            return subscription, True
+        if linked_token:
+            # Successor of the token the row currently holds.
+            subscription = subscription_crud.get_by_purchase_token(db, linked_token)
+            if subscription:
+                return subscription, True
+        for key in (linked_token, purchase_token):
+            if not key:
+                continue
+            subscription = subscription_crud.get_by_original_transaction_id(db, key)
+            if subscription:
+                # The row started from this chain but now holds another token.
+                return subscription, subscription.purchase_token is None
+        return None, False
 
     # ──────────────────────────────────────────────
     # Shared verification flow
@@ -412,16 +511,33 @@ class SubscriptionService:
             return None
 
         original_tx_id = verified["original_transaction_id"]
+        # What the store reports now -- a restored purchase can be long
+        # expired or refunded. None only for a Google state we don't map.
+        store_status = verified.get("status")
 
-        # Update subscription
-        subscription = subscription_crud.get_by_original_transaction_id(db, original_tx_id)
-        if subscription:
+        if platform == SubscriptionPlatform.GOOGLE:
+            subscription, is_current = self._find_google_subscription(
+                db, verified["purchase_token"], verified.get("linked_purchase_token")
+            )
+        else:
+            subscription = subscription_crud.get_by_original_transaction_id(db, original_tx_id)
+            is_current = True
+
+        event_type = None
+        if subscription and not is_current:
+            log.info(
+                f"Verification: purchase token replaced by a newer purchase on "
+                f"subscription_id={subscription.id}, leaving it unchanged"
+            )
+        elif subscription:
             subscription_crud.update_status(
-                db, subscription, SubscriptionStatus.ACTIVE,
+                db, subscription, store_status,
                 expires_at=verified.get("expires_date"),
                 transaction_id=verified.get("transaction_id"),
+                product_id=verified.get("product_id"),
+                purchase_token=verified.get("purchase_token"),
             )
-            event_type = SubscriptionEventType.RENEWAL
+            event_type = STATUS_EVENT_TYPES[subscription.status]
         else:
             subscription = Subscription(
                 user_id=user_id,
@@ -429,8 +545,8 @@ class SubscriptionService:
                 original_transaction_id=original_tx_id,
                 transaction_id=verified.get("transaction_id"),
                 purchase_token=verified.get("purchase_token"),
-                product_id=verified.get("product_id", product_id),
-                status=SubscriptionStatus.ACTIVE,
+                product_id=verified.get("product_id") or product_id,
+                status=store_status or SubscriptionStatus.EXPIRED,
                 expires_at=verified.get("expires_date"),
             )
             db.add(subscription)
@@ -440,14 +556,14 @@ class SubscriptionService:
 
         if platform == SubscriptionPlatform.GOOGLE:
             self.acknowledge_google_purchase(
-                verified.get("purchase_token"), verified.get("product_id", product_id)
+                verified.get("purchase_token"), verified.get("product_id") or product_id
             )
 
-        # Log event
-        subscription_crud.create_event(
-            db, subscription.id, event_type,
-            platform_event_data=verified.get("raw"),
-        )
+        if event_type:
+            subscription_crud.create_event(
+                db, subscription.id, event_type,
+                platform_event_data=verified.get("raw"),
+            )
 
         # Grant permanent supporter badge
         subscription_crud.grant_supporter_badge(db, user_id)
@@ -561,45 +677,17 @@ class SubscriptionService:
         root_certs = self._load_apple_root_certificates()
 
         for environment in (Environment.PRODUCTION, Environment.SANDBOX):
-            try:
-                client = AppStoreServerAPIClient(
-                    signing_key=private_key,
-                    key_id=settings.APPLE_KEY_ID,
-                    issuer_id=settings.APPLE_ISSUER_ID,
-                    bundle_id=settings.APPLE_BUNDLE_ID,
-                    environment=environment,
-                )
-                response = client.get_all_subscription_statuses(original_transaction_id)
-            except Exception as e:
-                log.debug(f"get_all_subscription_statuses failed on {environment}: {e}")
-                continue
-
-            verifier = SignedDataVerifier(
-                root_certificates=root_certs,
-                enable_online_checks=True,
-                environment=environment,
-                bundle_id=settings.APPLE_BUNDLE_ID,
-                app_apple_id=settings.APPLE_APP_ID,
+            latest = self._get_apple_latest_transaction(
+                self._apple_client(private_key, environment),
+                self._apple_verifier(root_certs, environment),
+                original_transaction_id,
             )
-
-            for group in response.data or []:
-                for item in group.lastTransactions or []:
-                    if item.originalTransactionId != original_transaction_id:
-                        continue
-                    try:
-                        decoded = verifier.verify_and_decode_signed_transaction(item.signedTransactionInfo)
-                    except Exception as e:
-                        log.debug(f"could not decode transaction for {original_transaction_id}: {e}")
-                        continue
-                    expires_at = (
-                        datetime.fromtimestamp(decoded.expiresDate / 1000, tz=timezone.utc)
-                        if decoded.expiresDate else None
-                    )
-                    return {
-                        "status": APPLE_STATUS_MAP.get(item.status),
-                        "raw_status": item.status.name if item.status else None,
-                        "expires_at": expires_at,
-                    }
+            if latest:
+                return {
+                    "status": latest["status"],
+                    "raw_status": latest["raw_status"],
+                    "expires_at": _from_apple_ms(latest["transaction"].expiresDate),
+                }
         return None
 
     def _get_google_live_status(self, purchase_token: str, product_id: str) -> Optional[dict]:
@@ -609,16 +697,35 @@ class SubscriptionService:
             return None
         if not verified:
             return None
-        raw_state = verified.get("subscription_state")
         return {
-            "status": GOOGLE_STATE_MAP.get(raw_state),
-            "raw_status": raw_state,
+            "status": verified.get("status"),
+            "raw_status": verified.get("subscription_state"),
             "expires_at": verified.get("expires_date"),
         }
 
     # ──────────────────────────────────────────────
     # Helpers
     # ──────────────────────────────────────────────
+
+    @staticmethod
+    def _apple_client(private_key: bytes, environment) -> AppStoreServerAPIClient:
+        return AppStoreServerAPIClient(
+            signing_key=private_key,
+            key_id=settings.APPLE_KEY_ID,
+            issuer_id=settings.APPLE_ISSUER_ID,
+            bundle_id=settings.APPLE_BUNDLE_ID,
+            environment=environment,
+        )
+
+    @staticmethod
+    def _apple_verifier(root_certs: list[bytes], environment) -> SignedDataVerifier:
+        return SignedDataVerifier(
+            root_certificates=root_certs,
+            enable_online_checks=True,
+            environment=environment,
+            bundle_id=settings.APPLE_BUNDLE_ID,
+            app_apple_id=settings.APPLE_APP_ID,
+        )
 
     def _read_apple_private_key(self) -> Optional[bytes]:
         try:
@@ -660,23 +767,27 @@ class SubscriptionService:
         return mapping.get(notification_type, (None, None))
 
     @staticmethod
-    def _map_google_notification(notification_type: int) -> tuple[Optional[SubscriptionEventType], Optional[SubscriptionStatus]]:
-        """Map Google RTDN notification type (int) to our event type and subscription status."""
+    def _map_google_notification(notification_type: int) -> Optional[SubscriptionEventType]:
+        """
+        Map Google RTDN notification type (int) to the event we log. The
+        status itself is taken from Google's live subscriptionState, not
+        from the notification type (see process_google_webhook).
+        """
         # Google notification types: https://developer.android.com/google/play/billing/rtdn-reference
         mapping = {
-            1: (SubscriptionEventType.RENEWAL, SubscriptionStatus.ACTIVE),           # SUBSCRIPTION_RECOVERED
-            2: (SubscriptionEventType.RENEWAL, SubscriptionStatus.ACTIVE),           # SUBSCRIPTION_RENEWED
-            3: (SubscriptionEventType.CANCELLATION, None),                           # SUBSCRIPTION_CANCELED (still active until period end)
-            4: (SubscriptionEventType.INITIAL_PURCHASE, SubscriptionStatus.ACTIVE),  # SUBSCRIPTION_PURCHASED
-            5: (SubscriptionEventType.GRACE_PERIOD, SubscriptionStatus.GRACE_PERIOD),# SUBSCRIPTION_ON_HOLD
-            6: (SubscriptionEventType.GRACE_PERIOD, SubscriptionStatus.GRACE_PERIOD),# SUBSCRIPTION_IN_GRACE_PERIOD
-            7: (SubscriptionEventType.RENEWAL, SubscriptionStatus.ACTIVE),           # SUBSCRIPTION_RESTARTED
-            10: (SubscriptionEventType.PAUSED, SubscriptionStatus.PAUSED),            # SUBSCRIPTION_PAUSED
-            11: (SubscriptionEventType.PAUSED, None),                               # SUBSCRIPTION_PAUSE_SCHEDULE_CHANGED
-            12: (SubscriptionEventType.REFUND, SubscriptionStatus.CANCELLED),        # SUBSCRIPTION_REVOKED
-            13: (SubscriptionEventType.EXPIRY, SubscriptionStatus.EXPIRED),          # SUBSCRIPTION_EXPIRED
+            1: SubscriptionEventType.RENEWAL,           # SUBSCRIPTION_RECOVERED
+            2: SubscriptionEventType.RENEWAL,           # SUBSCRIPTION_RENEWED
+            3: SubscriptionEventType.CANCELLATION,      # SUBSCRIPTION_CANCELED (still active until period end)
+            4: SubscriptionEventType.INITIAL_PURCHASE,  # SUBSCRIPTION_PURCHASED
+            5: SubscriptionEventType.GRACE_PERIOD,      # SUBSCRIPTION_ON_HOLD
+            6: SubscriptionEventType.GRACE_PERIOD,      # SUBSCRIPTION_IN_GRACE_PERIOD
+            7: SubscriptionEventType.RENEWAL,           # SUBSCRIPTION_RESTARTED
+            10: SubscriptionEventType.PAUSED,           # SUBSCRIPTION_PAUSED
+            11: SubscriptionEventType.PAUSED,           # SUBSCRIPTION_PAUSE_SCHEDULE_CHANGED
+            12: SubscriptionEventType.REFUND,           # SUBSCRIPTION_REVOKED
+            13: SubscriptionEventType.EXPIRY,           # SUBSCRIPTION_EXPIRED
         }
-        return mapping.get(notification_type, (None, None))
+        return mapping.get(notification_type)
 
 
 subscription_service = SubscriptionService()

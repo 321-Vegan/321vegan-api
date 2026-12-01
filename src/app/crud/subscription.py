@@ -32,6 +32,11 @@ class SubscriptionCRUDRepository(CRUDRepository):
     def get_by_original_transaction_id(self, db: Session, original_transaction_id: str) -> Optional[Subscription]:
         return self.get_one(db, self._model.original_transaction_id == original_transaction_id)
 
+    def get_by_purchase_token(self, db: Session, purchase_token: str) -> Optional[Subscription]:
+        return db.query(self._model).filter(
+            self._model.purchase_token == purchase_token
+        ).order_by(self._model.id.desc()).first()
+
     def create_event(
         self,
         db: Session,
@@ -63,15 +68,23 @@ class SubscriptionCRUDRepository(CRUDRepository):
         self,
         db: Session,
         subscription: Subscription,
-        status: SubscriptionStatus,
+        status: Optional[SubscriptionStatus],
         expires_at: Optional[datetime] = None,
         transaction_id: Optional[str] = None,
+        product_id: Optional[str] = None,
+        purchase_token: Optional[str] = None,
     ) -> Subscription:
-        subscription.status = status
+        """Update the given fields; any left as None keep their current value."""
+        if status is not None:
+            subscription.status = status
         if expires_at is not None:
             subscription.expires_at = expires_at
         if transaction_id is not None:
             subscription.transaction_id = transaction_id
+        if product_id is not None:
+            subscription.product_id = product_id
+        if purchase_token is not None:
+            subscription.purchase_token = purchase_token
         db.add(subscription)
         db.commit()
         db.refresh(subscription)
