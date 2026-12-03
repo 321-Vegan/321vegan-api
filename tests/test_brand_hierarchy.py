@@ -1,0 +1,101 @@
+"""Tests for brand hierarchies whose parent chain forms a cycle."""
+import unittest
+
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from app.database.base_class import Base
+from app.models import Brand, Checking, InterestingProduct, Product, ProductCategory, User
+from app.routes.brand import update_brand
+from app.schemas.brand import BrandUpdate
+from app.schemas.product import ProductOut
+
+
+class BrandHierarchyTestCase(unittest.TestCase):
+    def setUp(self):
+        engine = create_engine(
+            "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False},
+        )
+        self.addCleanup(engine.dispose)
+        with engine.begin() as connection:
+            Base.metadata.create_all(connection, tables=[
+                User.__table__, Brand.__table__, ProductCategory.__table__,
+                InterestingProduct.__table__, Product.__table__, Checking.__table__,
+            ])
+        self.db = Session(engine)
+        self.addCleanup(self.db.close)
+
+        # Hierarchy: Group (email) > Subsidiary > Label
+        self.group = Brand(name="Group", email="contact@group.test")
+        self.subsidiary = Brand(name="Subsidiary", parent=self.group)
+        self.label = Brand(name="Label", parent=self.subsidiary)
+        self.db.add_all([self.group, self.subsidiary, self.label])
+        self.db.commit()
+
+    def make_cycle(self, brand, parent):
+        # Bypasses the API check, as data already in the database may loop
+        self.db.execute(
+            Brand.__table__.update().where(Brand.id == brand.id).values(parent_id=parent.id)
+        )
+        self.db.commit()
+        self.db.expire_all()
+
+    def test_hierarchy_without_cycle(self):
+        self.assertEqual(self.label.root_email, "contact@group.test")
+        self.assertIsNone(self.label.root_contact_form_url)
+        self.assertEqual(self.label.parent_name_tree, ["Label", "Subsidiary", "Group"])
+        self.assertIs(self.label.root_brand, self.group)
+
+    def test_brand_being_its_own_parent(self):
+        alone = Brand(name="Alone")
+        self.db.add(alone)
+        self.db.commit()
+        self.make_cycle(alone, alone)
+
+        self.assertIsNone(alone.root_email)
+        self.assertIsNone(alone.root_contact_form_url)
+        self.assertEqual(alone.parent_name_tree, ["Alone"])
+        self.assertIs(alone.root_brand, alone)
+
+    def test_cycle_between_ancestors(self):
+        self.make_cycle(self.group, self.label)
+        self.group.email = None
+
+        self.assertIsNone(self.label.root_email)
+        self.assertEqual(self.label.parent_name_tree, ["Label", "Subsidiary", "Group"])
+
+    def test_product_of_a_brand_being_its_own_parent_serializes(self):
+        alone = Brand(name="Alone")
+        product = Product(ean="1", name="Product", brand=alone)
+        self.db.add_all([alone, product])
+        self.db.commit()
+        self.make_cycle(alone, alone)
+
+        product_out = ProductOut.model_validate(product, from_attributes=True)
+        self.assertIsNone(product_out.brand.root_email)
+
+    def test_update_refuses_the_brand_as_its_own_parent(self):
+        with self.assertRaises(HTTPException) as raised:
+            update_brand(self.group.id, BrandUpdate(name="Group", parent_id=self.group.id), self.db)
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIsNone(self.group.parent_id)
+
+    def test_update_refuses_a_descendant_as_parent(self):
+        with self.assertRaises(HTTPException) as raised:
+            update_brand(self.group.id, BrandUpdate(name="Group", parent_id=self.label.id), self.db)
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIsNone(self.group.parent_id)
+
+    def test_update_accepts_another_branch_as_parent(self):
+        other = Brand(name="Other")
+        self.db.add(other)
+        self.db.commit()
+
+        update_brand(self.label.id, BrandUpdate(name="Label", parent_id=other.id), self.db)
+        self.assertEqual(self.label.parent_name_tree, ["Label", "Other"])
+
+
+if __name__ == "__main__":
+    unittest.main()

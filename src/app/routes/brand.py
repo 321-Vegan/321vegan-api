@@ -287,6 +287,16 @@ def update_brand(
             detail=f"Brand with id {id} not found",
         )
 
+    # A brand can't be its own parent nor the child of one of its descendants:
+    # the hierarchy would loop
+    if brand_update.parent_id is not None:
+        parent = brand_crud.get_one(db, Brand.id == brand_update.parent_id)
+        if parent is not None and brand in parent.lineage():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Brand {parent.name} can't be the parent of {brand.name}: it is the brand itself or one of its sub-brands",
+            )
+
     try:
         brand = brand_crud.update(db, brand, brand_update)
     except IntegrityError as e:

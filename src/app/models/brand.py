@@ -28,30 +28,43 @@ class Brand(Base):
     criterion_scores = relationship(
         "BrandCriterionScore", back_populates="brand")
 
+    def lineage(self) -> list["Brand"]:
+        """
+        The brand then its ancestors, closest first.
+
+        Stops before a brand already seen, so a parent chain forming a cycle
+        (a brand being its own parent, for instance) can't recurse forever.
+        """
+        lineage, seen = [], set()
+        brand = self
+        while brand is not None and id(brand) not in seen:
+            seen.add(id(brand))
+            lineage.append(brand)
+            brand = brand.parent
+        return lineage
+
     @property
     def root_email(self) -> str | None:
-        if self.email is None and self.parent:
-            return self.parent.root_email
-        return self.email
+        return next(
+            (brand.email for brand in self.lineage() if brand.email is not None), None
+        )
 
     @property
     def root_contact_form_url(self) -> str | None:
-        if self.contact_form_url is None and self.parent:
-            return self.parent.root_contact_form_url
-        return self.contact_form_url
+        return next(
+            (brand.contact_form_url for brand in self.lineage()
+             if brand.contact_form_url is not None),
+            None,
+        )
 
     @property
     def parent_name_tree(self) -> list:
-        if self.parent:
-            return [self.name] + self.parent.parent_name_tree
-        return [self.name]
+        return [brand.name for brand in self.lineage()]
 
     @property
     def root_brand(self):
         """Get the root brand in the hierarchy."""
-        if self.parent:
-            return self.parent.root_brand
-        return self
+        return self.lineage()[-1]
 
     @hybrid_property
     def parent_name(self):
