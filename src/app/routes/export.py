@@ -8,7 +8,7 @@ import tempfile
 import os
 
 from app.database.db import get_db
-from app.models.product import Product, ProductState, ProductStatus
+from app.models.product import Product, ProductState, ProductStatus, ProductType
 from app.models.brand import Brand
 from app.models.cosmetic import Cosmetic
 from app.models.additive import Additive, AdditiveStatus
@@ -47,6 +47,12 @@ def export_status(product: Product) -> str:
     if product.state == ProductState.TO_INVESTIGATE:
         return "M"
     return map_status_to_export_format(product.status)
+
+
+def export_product_type(product: Product) -> str:
+    """The product's category in the app's database: FOOD, COSMETIC or
+    HOUSEHOLD. The app only looks up the Nutri-Score and Green-Score of food."""
+    return (product.product_type or ProductType.FOOD).value
 
 
 def extract_brand_name(product: Product) -> Optional[str]:
@@ -119,6 +125,7 @@ def create_sqlite_database(db_path: str) -> sqlite3.Connection:
             biodynamie TEXT,
             problem TEXT,
             has_non_vegan_old_receipe BOOLEAN DEFAULT 0,
+            product_type TEXT,
             FOREIGN KEY (brand_id) REFERENCES brands (id)
         )
     ''')
@@ -206,6 +213,8 @@ async def export_products_to_sqlite(
     - status: V (vegan), R (not vegan), M (maybe vegan), N (not found)
     - biodynamie: Y or null
     - problem: problem_description for non-vegan products
+    - has_non_vegan_old_receipe: 0 or 1
+    - product_type: FOOD (alimentaire), COSMETIC (cosmétique) or HOUSEHOLD (entretien)
     """
 
     try:
@@ -252,14 +261,15 @@ async def export_products_to_sqlite(
             problem = product.problem_description if product.status == ProductStatus.NON_VEGAN else None
 
             has_non_vegan_old_receipe = product.has_non_vegan_old_receipe if product.has_non_vegan_old_receipe else False
+            product_type = export_product_type(product)
 
             # Insert into SQLite
             try:
                 sqlite_cursor.execute('''
-                    INSERT OR REPLACE INTO products 
-                    (code, name, brand_id, brand, status, biodynamie, problem, has_non_vegan_old_receipe) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (code, name, brand_id, brand, status, biodynamie, problem, has_non_vegan_old_receipe))
+                    INSERT OR REPLACE INTO products
+                    (code, name, brand_id, brand, status, biodynamie, problem, has_non_vegan_old_receipe, product_type)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (code, name, brand_id, brand, status, biodynamie, problem, has_non_vegan_old_receipe, product_type))
 
                 exported_count += 1
 
