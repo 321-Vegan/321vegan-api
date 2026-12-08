@@ -13,7 +13,9 @@ from app.models import (
     Brand, BrandCriterionScore, Category, Checking, Criterion,
     InterestingProduct, Product, ProductCategory, User,
 )
-from app.routes.brand import merge_brand
+from app.models.user import UserRole
+from app.routes.brand import merge_brand, router as brand_router
+from app.routes.dependencies import RoleChecker
 from app.routes.interesting_product import _interesting_products_cache
 from app.schemas.brand import BrandMerge
 
@@ -174,6 +176,15 @@ class BrandMergeTestCase(unittest.TestCase):
         self.merge()
 
         self.assertEqual(_interesting_products_cache.get_or_set("all", lambda: "fresh"), "fresh")
+
+    def test_admins_only(self):
+        route = next(r for r in brand_router.routes if r.path == "/{id}/merge")
+        [check] = [d.dependency for d in route.dependencies
+                   if isinstance(d.dependency, RoleChecker)]
+        check(User(role=UserRole.ADMIN))
+        with self.assertRaises(HTTPException) as raised:
+            check(User(role=UserRole.CONTRIBUTOR))
+        self.assertEqual(raised.exception.status_code, 403)
 
     def test_refuses_merging_a_brand_into_itself(self):
         with self.assertRaises(HTTPException) as raised:
