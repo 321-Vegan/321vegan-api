@@ -8,8 +8,9 @@ from app.routes.dependencies import get_current_active_user, get_pagination_para
 from app.crud import brand_crud
 from app.database.db import get_db
 from app.log import get_logger
-from app.models import Brand
-from app.schemas.brand import BrandCreate, BrandOut, BrandUpdate, BrandOutPaginated, BrandFilters, BrandLookalikeFilter
+from app.models import Brand, User
+from app.routes.interesting_product import _interesting_products_cache
+from app.schemas.brand import BrandCreate, BrandMerge, BrandOut, BrandUpdate, BrandOutPaginated, BrandFilters, BrandLookalikeFilter
 from app.services.file_service import file_service
 
 log = get_logger(__name__)
@@ -364,6 +365,79 @@ def delete_brand(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Couldn't delete brand with id {id}. Error: {str(e)}",
         ) from e
+
+
+@router.post(
+    "/{id}/merge",
+    response_model=BrandOut,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(RoleChecker(["contributor", "admin"]))]
+)
+def merge_brand(
+    id: int,
+    brand_merge: BrandMerge,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """
+    Merge a duplicate brand into this one, then delete the duplicate.
+
+    This brand gets the products, interesting products, criterion scores and
+    sub-brands of the duplicate, and the details it lacks (email, contact
+    form, logo, background, parent). It keeps its name, and its own score
+    for a criterion both brands have. It is boycotted if either brand was.
+
+    Parameters:
+        id (int): The ID of the brand kept.
+        brand_merge (BrandMerge): The ID of the duplicate, deleted.
+        db (Session): The database session.
+        current_user (User): The user merging the brands.
+
+    Returns:
+        BrandOut: The brand kept, after the merge.
+
+    Raises:
+        HTTPException: If both IDs are the same brand.
+        HTTPException: If either brand does not exist.
+        HTTPException: If there is an error merging the brands.
+    """
+    if brand_merge.source_id == id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A brand can't be merged into itself",
+        )
+    target = brand_crud.get_one(db, Brand.id == id)
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Brand with id {id} not found",
+        )
+    source = brand_crud.get_one(db, Brand.id == brand_merge.source_id)
+    if source is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Brand with id {brand_merge.source_id} not found",
+        )
+
+    source_name = source.name
+    try:
+        logo_to_delete = brand_crud.merge_into(db, source, target)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Couldn't merge brand with id {brand_merge.source_id} into brand with id {id}. Error: {str(e)}",
+        ) from e
+
+    if logo_to_delete:
+        file_service.delete_image(logo_to_delete)
+    # Its interesting products may have moved to this brand
+    _interesting_products_cache.clear()
+    log.info(
+        f"Brand {brand_merge.source_id} ({source_name}) merged into brand {id} "
+        f"({target.name}) by user {current_user.id}")
+    return target
 
 
 @router.post("/{brand_id}/upload-logo", response_model=BrandOut, status_code=status.HTTP_200_OK)

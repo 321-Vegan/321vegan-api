@@ -38,6 +38,11 @@ class BrandUpdate(BrandBase):
     pass
 
 
+class BrandMerge(BaseModel):
+    # The duplicate merged into the brand of the route, then deleted
+    source_id: int
+
+
 class BrandInDB(BrandBase):
     id: int
     created_at: datetime
