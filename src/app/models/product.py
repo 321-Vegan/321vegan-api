@@ -60,6 +60,9 @@ class Product(Base):
     has_non_vegan_old_receipe = Column(Boolean, nullable=True)
     last_modified_by = Column(Integer, ForeignKey(
         "users.id"), nullable=True)
+    # Soft delete: the row stays (history, checkings, reviews) and keeps its
+    # EAN, so posting the product again brings it back
+    date_deleted = Column(DateTime(timezone=True), nullable=True, index=True)
     interesting_product_id = Column(Integer, ForeignKey(
         "interesting_products.id", ondelete="SET NULL"), nullable=True)
     interesting_product = relationship(

@@ -35,10 +35,12 @@ class InterestingProduct(Base):
     alternative_products = relationship("Product",
                                         back_populates="interesting_product")
 
-    # orm only foreignkey
+    # orm only foreignkey, soft-deleted products left out
     product = relationship(
         'Product',
-        primaryjoin="foreign(InterestingProduct.ean) == Product.ean"
+        primaryjoin="and_(foreign(InterestingProduct.ean) == Product.ean, "
+                    "Product.date_deleted.is_(None))",
+        viewonly=True,
     )
 
     @hybrid_property

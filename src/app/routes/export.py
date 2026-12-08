@@ -232,9 +232,10 @@ async def export_products_to_sqlite(
 
         # Query published products with their brands. Cosmetics to
         # investigate are exported as maybe vegan, shown as awaiting an
-        # answer; other in-progress states are excluded.
+        # answer; other in-progress states and deleted products are excluded.
         published_products = db.query(Product).filter(
-            Product.state.in_(EXPORTED_STATES)
+            Product.state.in_(EXPORTED_STATES),
+            Product.date_deleted.is_(None),
         ).all()
 
         # Export brands first
@@ -310,7 +311,8 @@ async def get_export_statistics(
     try:
         # Query published products - matches the export filter above.
         published_products = db.query(Product).filter(
-            Product.state.in_(EXPORTED_STATES)
+            Product.state.in_(EXPORTED_STATES),
+            Product.date_deleted.is_(None),
         ).all()
 
         # Calculate statistics

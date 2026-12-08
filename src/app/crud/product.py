@@ -1,5 +1,6 @@
 import enum
-from typing import List, Optional
+from datetime import datetime, timezone
+from typing import List, Optional, Sequence, Tuple
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from app.log import get_logger
@@ -7,6 +8,7 @@ from app.crud.base import CRUDRepository
 from app.models.brand import Brand
 from app.models.product import Product
 from app.models.product_edit import ProductEdit
+from app.models.product_lock import ProductLock
 from app.models.user import User
 from app.schemas.product import ProductCreate, ProductUpdate
 
@@ -17,12 +19,31 @@ HISTORY_FIELDS = (
     "ean", "name", "description", "problem_description", "brand_id",
     "status", "product_type", "biodynamic", "state",
     "has_non_vegan_old_receipe", "image", "brand_answer",
-    "interesting_product_id",
+    "interesting_product_id", "date_deleted",
 )
+
+# What a creation sets. A deleted product posted again takes them from the
+# post, or their default, as if it were created anew.
+RESTORED_FIELDS = (
+    "name", "description", "problem_description", "brand_id", "status",
+    "product_type", "biodynamic", "state", "has_non_vegan_old_receipe",
+    "interesting_product_id", "created_from_off", "last_modified_by",
+)
+
+NOT_DELETED = Product.date_deleted.is_(None)
 
 
 def _json_value(value):
-    return value.value if isinstance(value, enum.Enum) else value
+    if isinstance(value, enum.Enum):
+        return value.value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def _column_default(field: str):
+    default = Product.__table__.c[field].default
+    return default.arg if default is not None and default.is_scalar else None
 
 
 def _snapshot(product: Product) -> dict:
@@ -113,6 +134,35 @@ def brand_contact_clause(contact: str):
 
 
 class ProductCRUDRepository(CRUDRepository):
+    """Products CRUD. Every read leaves soft-deleted products out."""
+
+    def _query(self, db: Session):
+        return super()._query(db).filter(NOT_DELETED)
+
+    def count(self, db: Session, *args, **kwargs) -> int:
+        return super().count(db, *args, date_deleted__isnull=True, **kwargs)
+
+    def get_one(self, db: Session, *args, **kwargs) -> Optional[Product]:
+        return super().get_one(db, NOT_DELETED, *args, **kwargs)
+
+    def get_by_id(self, db: Session, id: int) -> Optional[Product]:
+        return self.get_one(db, self._model.id == id)
+
+    def get_many_ranked(
+        self,
+        db: Session,
+        search_field: str,
+        search_term: str,
+        skip: int = 0,
+        limit: int = 100,
+        clauses: Sequence = (),
+        **extra_filters,
+    ) -> Tuple[List[Product], int]:
+        return super().get_many_ranked(
+            db, search_field, search_term, skip=skip, limit=limit,
+            clauses=(*clauses, NOT_DELETED), **extra_filters,
+        )
+
     def get_product_by_ean(self, db: Session, ean: str) -> Optional[Product]:
         """
         Get a product by ean.
@@ -129,7 +179,8 @@ class ProductCRUDRepository(CRUDRepository):
     def create(
         self, db: Session, obj_create: ProductCreate, user: User | None
     ) -> Product:
-        """Create a new record with ownerin the database.
+        """Create a new record with owner in the database. A soft-deleted
+        product with the same EAN is brought back instead (see _restore).
 
         Parameters:
             db (Session): The database session.
@@ -138,7 +189,7 @@ class ProductCRUDRepository(CRUDRepository):
             user (User): the owner of the record.
 
         Returns:
-            ORMModel: The newly created record.
+            ORMModel: The newly created (or restored) record.
         """
         log.debug(
             "creating record for %s with data %s and owner %d",
@@ -152,14 +203,21 @@ class ProductCRUDRepository(CRUDRepository):
         )
         if user:
             obj_create_data['last_modified_by'] = user.id
-        db_obj = self._model(**obj_create_data)
-        db.add(db_obj)
-        # The creation is the first history entry. The column defaults
-        # aren't set yet: only what was given is recorded.
-        _add_history(db, db_obj, {}, {
-            field: _json_value(obj_create_data[field])
-            for field in HISTORY_FIELDS if obj_create_data.get(field) is not None
-        }, user)
+        deleted = db.query(self._model).filter(
+            self._model.ean == obj_create.ean,
+            self._model.date_deleted.is_not(None),
+        ).first()
+        if deleted is not None:
+            db_obj = self._restore(db, deleted, obj_create_data, user)
+        else:
+            db_obj = self._model(**obj_create_data)
+            db.add(db_obj)
+            # The creation is the first history entry. The column defaults
+            # aren't set yet: only what was given is recorded.
+            _add_history(db, db_obj, {}, {
+                field: _json_value(obj_create_data[field])
+                for field in HISTORY_FIELDS if obj_create_data.get(field) is not None
+            }, user)
 
         if user:
             user.nb_products_sent = (user.nb_products_sent or 0) + 1
@@ -169,6 +227,64 @@ class ProductCRUDRepository(CRUDRepository):
         if user:
             db.refresh(user)
         return db_obj
+
+    def _restore(
+        self, db: Session, product: Product, data: dict, user: User | None
+    ) -> Product:
+        """
+        Bring a soft-deleted product back for a new post of its EAN, as if it
+        were created anew: the post's values, the creation defaults for the
+        rest (so it's moderated again). Its id, history, checkings, reviews
+        and photos are kept. Not committed.
+
+        Parameters:
+            db (Session): The database session.
+            product (Product): The soft-deleted product.
+            data (dict): The posted values, as given to a creation.
+            user (User | None): The author of the post.
+
+        Returns:
+            Product: The restored product.
+        """
+        before = _snapshot(product)
+        for field in RESTORED_FIELDS:
+            setattr(product, field, data.get(field, _column_default(field)))
+        for field in ("image", "brand_answer"):
+            if field in data:
+                setattr(product, field, data[field])
+        product.date_deleted = None
+        product.created_at = datetime.now()
+        db.add(product)
+        _add_history(db, product, before, _snapshot(product), user)
+        return product
+
+    def soft_delete(self, db: Session, product: Product, user: User) -> Product:
+        """
+        Soft-deletes a product: it's left out of every read (app export
+        included) but its row stays, with its history, checkings, reviews and
+        photos, until its EAN is posted again. It leaves the alternatives of
+        its interesting product, and its validation lock is released.
+
+        Parameters:
+            db (Session): The database session.
+            product (Product): The product to soft-delete.
+            user (User): The user deleting it.
+
+        Returns:
+            Product: The soft-deleted product.
+        """
+        before = _snapshot(product)
+        product.date_deleted = datetime.now(timezone.utc)
+        product.interesting_product_id = None
+        product.last_modified_by = user.id
+        db.add(product)
+        _add_history(db, product, before, _snapshot(product), user)
+        db.query(ProductLock).filter(
+            ProductLock.product_id == product.id
+        ).delete(synchronize_session=False)
+        db.commit()
+        db.refresh(product)
+        return product
 
     def update(
         self,

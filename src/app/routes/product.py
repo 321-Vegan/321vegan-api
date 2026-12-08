@@ -287,7 +287,9 @@ def create_product(
     current_user_or_client=Depends(get_current_active_user_or_client)
 ):
     """
-    Create a product.
+    Create a product. If a deleted product has this EAN, it's brought back
+    instead, with the posted values as if it were new (same id, its history
+    and photos kept).
 
     Parameters:
         product_create (ProductCreate): The product data to be created.
@@ -486,18 +488,17 @@ def unlock_product(
 @router.delete("/{id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(RoleChecker(["contributor", "admin"]))])
 def delete_product(
     id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    active_user: User = Depends(get_current_active_user),
 ):
     """
-    Deletes a product by its ID.
+    Soft-deletes a product by its ID: it disappears everywhere (app export
+    included) but is kept, with its history and photos. Posting its EAN
+    again brings it back.
 
     Parameters:
         id (int): The ID of the product to delete.
         db (Session): The database session.
-
-    Returns:
-        dict: A dictionary containing the detail that
-            the product with the given ID was deleted.
 
     Raises:
         HTTPException: If the product with the given ID is not found.
@@ -514,14 +515,8 @@ def delete_product(
         )
 
     try:
-        image_path = product.image
-        brand_answer_path = product.brand_answer
-        product_crud.delete(db, product)
-        # Delete the physical file if it exists
-        if image_path:
-            s3_file_manager.delete_file(image_path)
-        if brand_answer_path:
-            s3_file_manager.delete_file(brand_answer_path)
+        # The photos are kept, for when the product comes back
+        product_crud.soft_delete(db, product, active_user)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

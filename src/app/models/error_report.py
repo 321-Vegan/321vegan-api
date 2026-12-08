@@ -21,8 +21,10 @@ class ErrorReport(Base):
 
     # relationships
     user = relationship("User", back_populates="error_reports")
-    # orm only foreignkey
+    # orm only foreignkey, soft-deleted products left out
     product = relationship(
         'Product',
-        primaryjoin="foreign(ErrorReport.ean) == Product.ean"
+        primaryjoin="and_(foreign(ErrorReport.ean) == Product.ean, "
+                    "Product.date_deleted.is_(None))",
+        viewonly=True,
     )
