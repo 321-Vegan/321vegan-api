@@ -177,10 +177,11 @@ class BrandMergeTestCase(unittest.TestCase):
 
         self.assertEqual(_interesting_products_cache.get_or_set("all", lambda: "fresh"), "fresh")
 
-    def test_admins_only(self):
+    def test_moderators_only(self):
         route = next(r for r in brand_router.routes if r.path == "/{id}/merge")
         [check] = [d.dependency for d in route.dependencies
                    if isinstance(d.dependency, RoleChecker)]
+        check(User(role=UserRole.MODERATOR))
         check(User(role=UserRole.ADMIN))
         with self.assertRaises(HTTPException) as raised:
             check(User(role=UserRole.CONTRIBUTOR))

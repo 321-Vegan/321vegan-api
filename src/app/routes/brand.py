@@ -371,7 +371,7 @@ def delete_brand(
     "/{id}/merge",
     response_model=BrandOut,
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(RoleChecker(["admin"]))]
+    dependencies=[Depends(RoleChecker(["moderator"]))]
 )
 def merge_brand(
     id: int,
