@@ -4,6 +4,11 @@ from typing import List, Optional
 from datetime import datetime, timezone
 
 
+class BrandParent(BaseModel):
+    id: int
+    name: str
+
+
 class Brand(BaseModel):
     id: int
     name: str
@@ -13,6 +18,7 @@ class Brand(BaseModel):
     root_contact_form_url: Optional[str] = None
     boycott: Optional[bool] = False
     background: Optional[str] = None
+    parent: Optional[BrandParent] = None
 
     @field_validator('boycott', mode='before')
     @classmethod

@@ -28,7 +28,7 @@ class BrandHierarchyTestCase(unittest.TestCase):
         self.addCleanup(self.db.close)
 
         # Hierarchy: Group (email) > Subsidiary > Label
-        self.group = Brand(name="Group", email="contact@group.test")
+        self.group = Brand(name="Group", email="contact@group.example.com")
         self.subsidiary = Brand(name="Subsidiary", parent=self.group)
         self.label = Brand(name="Label", parent=self.subsidiary)
         self.db.add_all([self.group, self.subsidiary, self.label])
@@ -43,10 +43,24 @@ class BrandHierarchyTestCase(unittest.TestCase):
         self.db.expire_all()
 
     def test_hierarchy_without_cycle(self):
-        self.assertEqual(self.label.root_email, "contact@group.test")
+        self.assertEqual(self.label.root_email, "contact@group.example.com")
         self.assertIsNone(self.label.root_contact_form_url)
         self.assertEqual(self.label.parent_name_tree, ["Label", "Subsidiary", "Group"])
         self.assertIs(self.label.root_brand, self.group)
+
+    def test_product_brand_serializes_its_parent(self):
+        product = Product(ean="1", name="Product", brand=self.label)
+        top_product = Product(ean="2", name="Top product", brand=self.group)
+        self.db.add_all([product, top_product])
+        self.db.commit()
+
+        product_out = ProductOut.model_validate(product, from_attributes=True)
+        self.assertEqual(
+            product_out.model_dump()["brand"]["parent"],
+            {"id": self.subsidiary.id, "name": "Subsidiary"},
+        )
+        top_product_out = ProductOut.model_validate(top_product, from_attributes=True)
+        self.assertIsNone(top_product_out.brand.parent)
 
     def test_brand_being_its_own_parent(self):
         alone = Brand(name="Alone")
