@@ -43,19 +43,39 @@ class Brand(Base):
             brand = brand.parent
         return lineage
 
+    def inherited(self, field: str) -> tuple[str | None, Optional["Brand"]]:
+        """
+        The value of a field for the brand, or else for its closest ancestor
+        having one, at any depth, and the brand it comes from.
+
+        A blank value counts as missing, as in crud.product.brand_contact_clause.
+
+        Returns:
+            tuple: The value and its brand, (None, None) if no brand of the
+                lineage has one.
+        """
+        for brand in self.lineage():
+            value = getattr(brand, field)
+            if value and value.strip():
+                return value, brand
+        return None, None
+
     @property
     def root_email(self) -> str | None:
-        return next(
-            (brand.email for brand in self.lineage() if brand.email is not None), None
-        )
+        return self.inherited("email")[0]
 
     @property
     def root_contact_form_url(self) -> str | None:
-        return next(
-            (brand.contact_form_url for brand in self.lineage()
-             if brand.contact_form_url is not None),
-            None,
-        )
+        return self.inherited("contact_form_url")[0]
+
+    @property
+    def root_background(self) -> str | None:
+        return self.inherited("background")[0]
+
+    @property
+    def root_background_brand(self) -> Optional["Brand"]:
+        """The brand root_background comes from: the brand itself or an ancestor."""
+        return self.inherited("background")[1]
 
     @property
     def parent_name_tree(self) -> list:

@@ -18,6 +18,10 @@ class Brand(BaseModel):
     root_contact_form_url: Optional[str] = None
     boycott: Optional[bool] = False
     background: Optional[str] = None
+    # Its own background, or else its closest ancestor's
+    root_background: Optional[str] = None
+    # The brand root_background comes from: the brand itself or an ancestor
+    root_background_brand: Optional[BrandParent] = None
     parent: Optional[BrandParent] = None
 
     @field_validator('boycott', mode='before')
@@ -34,6 +38,14 @@ class BrandBase(BaseModel):
     logo_path: Optional[str] = None
     boycott: Optional[bool] = False
     background: Optional[str] = None
+
+    @field_validator('email', 'contact_form_url', 'background', mode='before')
+    @classmethod
+    def blank_as_none(cls, v):
+        # Stored as NULL, so that the brand inherits its parent's
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
 
 class BrandCreate(BrandBase):
@@ -69,6 +81,10 @@ class BrandOut(BaseModel):
     parent: Optional[Brand] = None
     score: Optional[float] = None
     background: Optional[str] = None
+    # Its own background, or else its closest ancestor's
+    root_background: Optional[str] = None
+    # The brand root_background comes from: the brand itself or an ancestor
+    root_background_brand: Optional[BrandParent] = None
 
     @field_validator('boycott', mode='before')
     @classmethod

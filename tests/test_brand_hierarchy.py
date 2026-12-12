@@ -7,9 +7,12 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.database.base_class import Base
-from app.models import Brand, Checking, InterestingProduct, Product, ProductCategory, User
+from app.models import (
+    Brand, BrandCriterionScore, Category, Checking, Criterion,
+    InterestingProduct, Product, ProductCategory, User,
+)
 from app.routes.brand import update_brand
-from app.schemas.brand import BrandUpdate
+from app.schemas.brand import BrandOut, BrandUpdate
 from app.schemas.product import ProductOut
 
 
@@ -23,6 +26,7 @@ class BrandHierarchyTestCase(unittest.TestCase):
             Base.metadata.create_all(connection, tables=[
                 User.__table__, Brand.__table__, ProductCategory.__table__,
                 InterestingProduct.__table__, Product.__table__, Checking.__table__,
+                Category.__table__, Criterion.__table__, BrandCriterionScore.__table__,
             ])
         self.db = Session(engine)
         self.addCleanup(self.db.close)
@@ -48,6 +52,74 @@ class BrandHierarchyTestCase(unittest.TestCase):
         self.assertEqual(self.label.parent_name_tree, ["Label", "Subsidiary", "Group"])
         self.assertIs(self.label.root_brand, self.group)
 
+    def test_background_inherited_from_any_ancestor(self):
+        self.group.background = "Group answer"
+        self.db.commit()
+
+        self.assertEqual(self.label.root_background, "Group answer")
+        self.assertIs(self.label.root_background_brand, self.group)
+        self.assertIsNone(self.label.background)
+
+    def test_closest_background_wins(self):
+        self.group.background = "Group answer"
+        self.subsidiary.background = "Subsidiary answer"
+        self.db.commit()
+
+        self.assertEqual(self.label.root_background, "Subsidiary answer")
+        self.assertIs(self.label.root_background_brand, self.subsidiary)
+
+        self.label.background = "Label answer"
+        self.db.commit()
+        self.assertEqual(self.label.root_background, "Label answer")
+        self.assertIs(self.label.root_background_brand, self.label)
+
+    def test_blank_values_are_inherited(self):
+        self.group.background = "Group answer"
+        self.group.contact_form_url = "https://group.example.com/contact"
+        self.subsidiary.background = "  \n"
+        self.subsidiary.email = ""
+        self.subsidiary.contact_form_url = ""
+        self.db.commit()
+
+        self.assertEqual(self.label.root_background, "Group answer")
+        self.assertIs(self.label.root_background_brand, self.group)
+        self.assertEqual(self.label.root_email, "contact@group.example.com")
+        self.assertEqual(self.label.root_contact_form_url, "https://group.example.com/contact")
+
+    def test_no_background_in_the_lineage(self):
+        self.assertIsNone(self.label.root_background)
+        self.assertIsNone(self.label.root_background_brand)
+
+    def test_blank_values_are_saved_as_null(self):
+        update_brand(
+            self.subsidiary.id,
+            BrandUpdate(name="Subsidiary", parent_id=self.group.id,
+                        email="", contact_form_url=" ", background="\n"),
+            self.db,
+        )
+        self.assertIsNone(self.subsidiary.email)
+        self.assertIsNone(self.subsidiary.contact_form_url)
+        self.assertIsNone(self.subsidiary.background)
+
+    def test_product_brand_serializes_its_inherited_background(self):
+        self.group.background = "Group answer"
+        product = Product(ean="1", name="Product", brand=self.label)
+        self.db.add(product)
+        self.db.commit()
+
+        brand_out = ProductOut.model_validate(product, from_attributes=True).model_dump()["brand"]
+        self.assertIsNone(brand_out["background"])
+        self.assertEqual(brand_out["root_background"], "Group answer")
+        self.assertEqual(
+            brand_out["root_background_brand"], {"id": self.group.id, "name": "Group"},
+        )
+
+        label_out = BrandOut.model_validate(self.label, from_attributes=True).model_dump()
+        self.assertEqual(label_out["root_background"], "Group answer")
+        self.assertEqual(
+            label_out["root_background_brand"], {"id": self.group.id, "name": "Group"},
+        )
+
     def test_product_brand_serializes_its_parent(self):
         product = Product(ean="1", name="Product", brand=self.label)
         top_product = Product(ean="2", name="Top product", brand=self.group)
@@ -70,6 +142,7 @@ class BrandHierarchyTestCase(unittest.TestCase):
 
         self.assertIsNone(alone.root_email)
         self.assertIsNone(alone.root_contact_form_url)
+        self.assertIsNone(alone.root_background)
         self.assertEqual(alone.parent_name_tree, ["Alone"])
         self.assertIs(alone.root_brand, alone)
 
