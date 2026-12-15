@@ -3,6 +3,7 @@ from typing import List, Optional, TYPE_CHECKING
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from datetime import datetime, timezone
 from app.models.user import normalize_friend_code
+from app.models.user_consent import CURRENT_TERMS_VERSION
 
 
 class ScanSummaryItem(BaseModel):
@@ -65,6 +66,9 @@ class UserOut(UserBase):
     # them again when they aren't up to date (POST /me/terms)
     accepted_terms_version: Optional[str] = None
     terms_up_to_date: bool = False
+    # The version in force, the same for everyone: the app asks for it at
+    # launch once per version
+    current_terms_version: str = CURRENT_TERMS_VERSION
     # News by email agreed to (PUT /me/marketing-emails)
     marketing_emails: bool = False
 
