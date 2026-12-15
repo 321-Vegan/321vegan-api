@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 from botocore.config import Config
 from fastapi import UploadFile, HTTPException
 from PIL import Image, ImageOps, UnidentifiedImageError
-from typing import TypeVar
+from typing import BinaryIO, Optional, TypeVar
 from app.utils import validate_image
 from app.config import settings
 
@@ -122,6 +122,40 @@ class S3FileManager:
                 status_code=500, detail=f"Error saving file: {str(e)}")
         finally:
             file.file.close()
+
+    def upload_public_file(
+        self,
+        object_name: str,
+        file: BinaryIO,
+        content_type: str,
+        cache_control: str,
+        content_disposition: Optional[str] = None,
+    ) -> str:
+        """
+        Upload a file as it is (no image processing), readable by anyone.
+        Errors are raised as they are, for scripts.
+
+        Args:
+            object_name (str): the key of the object
+            file (BinaryIO): the file to upload, opened in binary mode
+            content_type (str): its MIME type
+            cache_control (str): the Cache-Control header served with it
+            content_disposition (Optional[str]): the Content-Disposition
+                header, e.g. to download it under a name
+
+        Returns:
+            str: S3 bucket path of the saved file
+        """
+        extra_args = {
+            'ACL': 'public-read',
+            'ContentType': content_type,
+            'CacheControl': cache_control,
+        }
+        if content_disposition:
+            extra_args['ContentDisposition'] = content_disposition
+        self.s3_client.upload_fileobj(
+            file, self.bucket_name, object_name, ExtraArgs=extra_args)
+        return object_name
 
     def file_exists(self, object_name: str) -> bool:
         """

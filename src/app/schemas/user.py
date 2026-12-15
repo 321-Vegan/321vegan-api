@@ -23,6 +23,10 @@ class UserBase(BaseModel):
 
 class UserCreate(UserBase):
     password: str
+    # From the app's registration form: the terms (CGU) in force accepted,
+    # news by email wanted. Recorded as consents, not on the user row.
+    accept_terms: bool = False
+    marketing_emails: bool = False
 
 class UserUpdate(UserBase):
     pass
@@ -57,6 +61,12 @@ class UserOut(UserBase):
     scanned_products: List[ScanSummaryItem] = []
     # To send things to the user, e.g. restaurant selections
     friend_code: Optional[str] = None
+    # Latest version of the terms (CGU) accepted; the app asks to accept
+    # them again when they aren't up to date (POST /me/terms)
+    accepted_terms_version: Optional[str] = None
+    terms_up_to_date: bool = False
+    # News by email agreed to (PUT /me/marketing-emails)
+    marketing_emails: bool = False
 
     @field_validator('nb_products_sent', mode='before')
     @classmethod
@@ -158,6 +168,11 @@ class FriendCodeUpdate(BaseModel):
         if code in RESERVED_FRIEND_CODES:
             raise ValueError("This friend code is reserved")
         return code
+
+
+class MarketingEmailsUpdate(BaseModel):
+    """The user's choice about news from 321 Vegan by email."""
+    accepted: bool
 
 
 class FriendCodeAdminUpdate(BaseModel):

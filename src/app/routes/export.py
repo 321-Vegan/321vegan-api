@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status as apiStatus
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
+from datetime import datetime, timezone
 from typing import Optional
 import sqlite3
 import tempfile
@@ -31,6 +32,35 @@ def map_status_to_export_format(status: ProductStatus) -> str:
     }
     return mapping.get(status, "N")
 
+
+# The products database is open data, partly from Open Food Facts: every copy
+# (the app's database, the public download) carries its licence, see
+# write_license. Mirrored on the website (CGU, article 9, and open data page).
+LICENSE = {
+    "license": "Open Database License (ODbL) 1.0",
+    "license_url": "https://opendatacommons.org/licenses/odbl/1-0/",
+    "contents_license": "Database Contents License (DbCL) 1.0",
+    "contents_license_url": "https://opendatacommons.org/licenses/dbcl/1-0/",
+    "attribution": "321 Vegan (https://321vegan.fr), d'après Open Food Facts "
+                   "(https://world.openfoodfacts.org)",
+    # The notice of article 4.3 of the ODbL, with the database's name and
+    # URI: to display wherever a reuse shows the data (website, open data
+    # page)
+    "required_notice": "Contient des informations de 321 Vegan "
+                       "(https://321vegan.fr), disponibles sous licence Open "
+                       "Database License (ODbL) "
+                       "(https://opendatacommons.org/licenses/odbl/1-0/).",
+    "attribution_guidelines": "https://321vegan.fr/donnees-ouvertes#mention",
+    "notice": "Cette base de données est mise à disposition sous licence ODbL "
+              "1.0, et son contenu sous licence DbCL 1.0. Elle contient des "
+              "informations issues d'Open Food Facts, disponibles sous licence "
+              "ODbL. Toute utilisation publique d'informations de la base "
+              "doit afficher la mention required_notice, visible à côté de "
+              "ces informations (voir attribution_guidelines). Cette table "
+              "doit rester dans toute copie de la base, et toute base de "
+              "données qui en dérive doit être diffusée sous la même licence "
+              "et proposée à ses utilisateur·ices.",
+}
 
 # Product states in the app's SQLite database.
 EXPORTED_STATES = [
@@ -189,19 +219,32 @@ def create_additives_sqlite_database(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-@router.get("/products/sqlite", summary="Export products to SQLite")
-async def export_products_to_sqlite(
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
-):
-    """
-    Export published products to SQLite format.
+def write_license(sqlite_cursor: sqlite3.Cursor, generated_at: datetime) -> None:
+    """Write the licence of the products database (LICENSE) and the date
+    it was generated in its license table."""
+    sqlite_cursor.execute('''
+        CREATE TABLE IF NOT EXISTS license (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    ''')
+    sqlite_cursor.executemany(
+        'INSERT OR REPLACE INTO license (key, value) VALUES (?, ?)',
+        [*LICENSE.items(),
+         ("generated_at", generated_at.isoformat(timespec="seconds"))],
+    )
 
-    Returns a downloadable SQLite file containing:
+
+def build_products_sqlite(
+    db: Session, path: str, generated_at: Optional[datetime] = None,
+) -> dict:
+    """
+    Write the products database to a SQLite file: the one the app reads,
+    also published as open data (scripts/publish_open_data.py).
 
     Brands table with columns:
     - id: brand ID
-    - name: brand name  
+    - name: brand name
     - parent_id: parent brand ID (if exists)
     - boycott: boycott status (0 or 1)
 
@@ -215,16 +258,20 @@ async def export_products_to_sqlite(
     - problem: problem_description for non-vegan products
     - has_non_vegan_old_receipe: 0 or 1
     - product_type: FOOD (alimentaire), COSMETIC (cosmétique) or HOUSEHOLD (entretien)
+
+    License table (key, value): the licence (see LICENSE) and generated_at.
+
+    Parameters:
+        db (Session): The database session.
+        path (str): The SQLite file to write.
+        generated_at (Optional[datetime]): The date written in the license
+            table, now (UTC) by default.
+
+    Returns:
+        dict: The number of products exported and skipped, and of brands.
     """
-
+    sqlite_conn = create_sqlite_database(path)
     try:
-        # Create temporary SQLite file
-        temp_fd, temp_path = tempfile.mkstemp(
-            suffix='.db', prefix='vegan_products_')
-        os.close(temp_fd)
-
-        # Create SQLite database
-        sqlite_conn = create_sqlite_database(temp_path)
         sqlite_cursor = sqlite_conn.cursor()
 
         # Clear existing data
@@ -278,9 +325,35 @@ async def export_products_to_sqlite(
                 log.error(f"Error inserting product {code}: {e}")
                 skipped_count += 1
 
-        # Commit changes
+        write_license(sqlite_cursor, generated_at or datetime.now(timezone.utc))
         sqlite_conn.commit()
+    finally:
         sqlite_conn.close()
+
+    return {
+        "products": exported_count,
+        "skipped": skipped_count,
+        "brands": brand_stats["exported"],
+    }
+
+
+@router.get("/products/sqlite", summary="Export products to SQLite")
+async def export_products_to_sqlite(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Export published products to SQLite format: a downloadable SQLite file
+    with brands, products and the licence (see build_products_sqlite).
+    """
+
+    try:
+        # Create temporary SQLite file
+        temp_fd, temp_path = tempfile.mkstemp(
+            suffix='.db', prefix='vegan_products_')
+        os.close(temp_fd)
+
+        build_products_sqlite(db, temp_path)
 
         return FileResponse(
             path=temp_path,

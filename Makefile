@@ -1,4 +1,4 @@
-.PHONY: install run up stop down initdb migration-create migration-apply migration-down migration-current migration-history create-admin notifications-cleanup fcm-worker fcm-worker-once test-notifications
+.PHONY: install run up stop down initdb migration-create migration-apply migration-down migration-current migration-history create-admin notifications-cleanup open-data fcm-worker fcm-worker-once test-notifications
 
 ifneq (,$(wildcard ./.env))
     include .env
@@ -55,6 +55,9 @@ create-admin: ## Create the admin user
 
 notifications-cleanup: ## Delete notifications past their retention date
 	docker exec 321veganapi poetry run python -m scripts.cleanup_notifications
+
+open-data: ## Publish the products database as open data (ODbL) in the bucket; schedule on the 1st of each month
+	docker exec 321veganapi poetry run python -m scripts.publish_open_data
 
 fcm-worker: ## Build and start the FCM worker profile
 	docker compose --profile fcm up -d --build 321veganfcmworker

@@ -10,6 +10,7 @@ from app.models.checking import Checking
 from app.models.error_report import ErrorReport
 from app.models.product_review import ProductReview
 from app.models.restaurant import Restaurant
+from app.models.user_consent import CURRENT_TERMS_VERSION, ConsentType, UserConsent
 
 
 class UserRole(str, enum.Enum):
@@ -98,6 +99,12 @@ class User(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    consents = relationship(
+        "UserConsent",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     def _count(self, model, relationship_attr, *criteria) -> int:
         """Count the user's rows of a relationship (matching some criteria)
@@ -143,6 +150,34 @@ class User(Base):
         return self._count(Restaurant, User.restaurants,
                            Restaurant.validated.is_(False),
                            Restaurant.date_deleted.isnot(None))
+
+    def latest_consent(self, consent_type: ConsentType):
+        """Return the user's latest consent of a type (their current
+        choice), or None"""
+        session = object_session(self)
+        if session is None:
+            return None
+        return session.query(UserConsent).filter(
+            UserConsent.user_id == self.id,
+            UserConsent.consent_type == consent_type,
+        ).order_by(UserConsent.created_at.desc(), UserConsent.id.desc()).first()
+
+    @property
+    def accepted_terms_version(self):
+        """Return the latest version of the terms the user accepted, or None"""
+        consent = self.latest_consent(ConsentType.TERMS)
+        return consent.version if consent else None
+
+    @property
+    def terms_up_to_date(self) -> bool:
+        """Return True if the user accepted the terms in force"""
+        return self.accepted_terms_version == CURRENT_TERMS_VERSION
+
+    @property
+    def marketing_emails(self) -> bool:
+        """Return True if the user agreed to receive news by email"""
+        consent = self.latest_consent(ConsentType.MARKETING_EMAILS)
+        return bool(consent and consent.granted)
 
     @property
     def subscription_status(self):

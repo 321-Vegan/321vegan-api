@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.routes.dependencies import get_current_superuser, get_pagination_params, get_sort_by_params, RoleChecker, get_current_active_user_or_client, get_admin_or_client, get_current_active_user
 from app.crud import user_crud
+from app.crud.user_consent import user_consent_crud
 from app.database.db import get_db
 from app.log import get_logger
 from app.models import ApiClient, User
@@ -280,12 +281,18 @@ def create_user(
             in the system",
         )
     try:
-        dict_user_create = user_create.model_dump()
+        # Consents, not columns of the user: recorded once it exists
+        dict_user_create = user_create.model_dump(
+            exclude={"accept_terms", "marketing_emails"})
         dict_user_create['password'] = get_password_hash(user_create.password)
         user_in = UserCreate(
             **dict_user_create,
         )
         user = user_crud.create(db, user_in)
+        if user_create.accept_terms:
+            user_consent_crud.accept_terms(db, user)
+        if user_create.marketing_emails:
+            user_consent_crud.set_marketing_emails(db, user, True)
 
     except IntegrityError as e:
         error_message = str(e.orig)

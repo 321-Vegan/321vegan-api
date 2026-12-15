@@ -36,3 +36,4 @@ from app.models.push_device import PushDevice
 from app.models.notification_delivery import NotificationDelivery
 from app.models.veganuary_week import VeganuaryWeek
 from app.models.veganuary_day import VeganuaryDay
+from app.models.user_consent import UserConsent, ConsentType

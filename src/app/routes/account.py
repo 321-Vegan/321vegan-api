@@ -8,12 +8,13 @@ from sqlalchemy.orm import Session
 from app.routes.dependencies import get_current_active_user, get_pagination_params, get_sort_by_params
 from app.crud import user_crud, b12_intake_crud
 from app.crud.error_reports import error_report_crud
+from app.crud.user_consent import user_consent_crud
 from app.database.db import get_db
 from app.log import get_logger
 from app.models import User
 from app.schemas.b12_intake import B12IntakeOut
 from app.schemas.error_report import ErrorReportOutPaginated
-from app.schemas.user import FriendCodeUpdate, UserOut, UserUpdateOwn
+from app.schemas.user import FriendCodeUpdate, MarketingEmailsUpdate, UserOut, UserUpdateOwn
 from app.schemas.auth import EmailChangeRequest, PasswordChangeRequest
 from app.security import get_password_hash, verify_password, validate_password_strength
 from app.services.email import email_service
@@ -104,6 +105,42 @@ def update_current_active_user(
             detail=f"Couldn't update current active user. Error: {str(e)}",
         ) from e
     return user
+
+
+@router.post("/terms", response_model=UserOut, status_code=status.HTTP_200_OK)
+def accept_terms(
+    db: Session = Depends(get_db),
+    active_user: User = Depends(get_current_active_user),
+):
+    """
+    Accept the terms (CGU) in force, the version on the website. Kept as
+    proof with the date; accepting them again changes nothing.
+
+    Returns:
+        UserOut: The user, with terms_up_to_date.
+    """
+    user_consent_crud.accept_terms(db, active_user)
+    return active_user
+
+
+@router.put("/marketing-emails", response_model=UserOut, status_code=status.HTTP_200_OK)
+def update_marketing_emails(
+    choice: MarketingEmailsUpdate,
+    db: Session = Depends(get_db),
+    active_user: User = Depends(get_current_active_user),
+):
+    """
+    Agree to, or stop, news from 321 Vegan by email. Each change is kept
+    with its date, as proof of consent.
+
+    Parameters:
+        choice (MarketingEmailsUpdate): accepted, true or false.
+
+    Returns:
+        UserOut: The user, with marketing_emails.
+    """
+    user_consent_crud.set_marketing_emails(db, active_user, choice.accepted)
+    return active_user
 
 
 @router.put("/friend-code", response_model=UserOut, status_code=status.HTTP_200_OK)
