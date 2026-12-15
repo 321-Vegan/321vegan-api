@@ -175,9 +175,5 @@ class User(Base):
         return self.role == UserRole.ADMIN
 
     @hybrid_method
-    def is_contributor(self) -> bool:
-        return self.role == UserRole.CONTRIBUTOR
-
-    @hybrid_method
     def has_role(self, role) -> bool:
         return role in self.roles

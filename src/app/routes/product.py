@@ -12,6 +12,7 @@ from app.database.db import get_db
 from app.log import get_logger
 from app.models import ApiClient, Product, ProductLock, User
 from app.models.product import ProductState, ProductStatus
+from app.models.user import UserRole
 from app.schemas.product import ProductCreate, ProductOut, ProductUpdate, ProductOutPaginated, ProductOutCount, ProductFilters, ProductFile, ProductBrandAnswerFile, ProductEditOut, ProductLockOut
 from app.services.s3_file_manager import s3_file_manager
 
@@ -38,6 +39,49 @@ def product_for_app(product: Product) -> ProductOut:
 
 def _lock_out(lock: ProductLock) -> ProductLockOut:
     return ProductLockOut(locked_by=lock.user.nickname, locked_at=lock.locked_at)
+
+
+def allowed_state(
+    caller: User | ApiClient,
+    requested: Optional[str],
+    current: Optional[ProductState] = None,
+) -> Optional[str]:
+    """
+    The state a product may get from this caller: only an admin publishes.
+
+    - an admin: the requested state;
+    - a contributor (or a moderator): any state but PUBLISHED, which waits
+      for the admin (WAITING_PUBLISH), like any change to a published product;
+    - anyone else (a user, an API client such as the app): CREATED, the
+      product waits for verification.
+
+    Parameters:
+        caller (User | ApiClient): Who creates or updates the product.
+        requested (Optional[str]): The state sent, None if there is none.
+        current (Optional[ProductState]): The product's state, for an update.
+
+    Returns:
+        Optional[str]: The state to save, None to leave it as it is.
+    """
+    if isinstance(caller, User) and caller.is_admin():
+        return requested
+    if not (isinstance(caller, User) and caller.has_role(UserRole.CONTRIBUTOR)):
+        return ProductState.CREATED.value
+    if requested == ProductState.PUBLISHED or current == ProductState.PUBLISHED:
+        return ProductState.WAITING_PUBLISH.value
+    return requested
+
+
+def _with_allowed_state(data, schema, caller, current=None):
+    """The posted data with its state limited by allowed_state. Only the
+    fields the client sent stay set, so an update doesn't clobber the others
+    with defaults."""
+    values = data.model_dump(exclude_unset=True)
+    state = allowed_state(caller, values.get("state"), current)
+    if state == values.get("state"):
+        return data
+    values["state"] = state
+    return schema(**values)
 
 
 def _lock_conflict(lock: ProductLock) -> HTTPException:
@@ -289,7 +333,8 @@ def create_product(
     """
     Create a product. If a deleted product has this EAN, it's brought back
     instead, with the posted values as if it were new (same id, its history
-    and photos kept).
+    and photos kept). The posted state is limited by the caller's role, see
+    allowed_state.
 
     Parameters:
         product_create (ProductCreate): The product data to be created.
@@ -305,6 +350,8 @@ def create_product(
         HTTPException: If there is an error creating
             the product in the database.
     """
+    product_create = _with_allowed_state(
+        product_create, ProductCreate, current_user_or_client)
     try:
         user = None
         if isinstance(current_user_or_client, User):
@@ -378,15 +425,9 @@ def update_product(
     if lock and lock.user_id != active_user.id:
         raise _lock_conflict(lock)
 
+    product_update = _with_allowed_state(
+        product_update, ProductUpdate, active_user, product.state)
     try:
-        if active_user.is_contributor() and product.state == ProductState.PUBLISHED:
-            # Only override the state; keep every other field the client
-            # actually sent (avoids clobbering non-null columns with defaults).
-            dict_product_update = product_update.model_dump(exclude_unset=True)
-            dict_product_update['state'] = ProductState.WAITING_PUBLISH
-            product_update = ProductUpdate(
-                **dict_product_update,
-            )
         product = product_crud.update(db, product, product_update, active_user)
         # The work is done: release the user's lock
         product_lock_crud.unlock(db, product, active_user)
