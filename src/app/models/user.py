@@ -5,7 +5,7 @@ from sqlalchemy import Column, Integer, SmallInteger, String, Boolean, Enum, Dat
 from sqlalchemy.orm import relationship, object_session, with_parent
 from sqlalchemy.ext.hybrid import hybrid_method
 from app.database.base_class import Base
-from app.models.subscription import SubscriptionStatus
+from app.models.subscription import PREMIUM_STATUSES
 from app.models.checking import Checking
 from app.models.error_report import ErrorReport
 from app.models.product_review import ProductReview
@@ -181,11 +181,11 @@ class User(Base):
 
     @property
     def subscription_status(self):
-        """Return the status of the user's latest subscription, or None"""
+        """Return the status of the user's subscription (one giving premium access first, then the latest), or None"""
         if not self.subscriptions:
             return None
         latest = max(self.subscriptions,
-                     key=lambda s: s.created_at or datetime.min)
+                     key=lambda s: (s.status in PREMIUM_STATUSES, s.created_at or datetime.min))
         return latest.status
 
     @property
@@ -193,7 +193,7 @@ class User(Base):
         """Return True if the user has premium access (bypass or active/grace subscription)"""
         if self.subscription_bypass:
             return True
-        return self.subscription_status in (SubscriptionStatus.ACTIVE, SubscriptionStatus.GRACE_PERIOD)
+        return self.subscription_status in PREMIUM_STATUSES
 
     @property
     def roles(self) -> list:

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.crud.subscription import subscription_crud
 from app.models.subscription import (
+    PREMIUM_STATUSES,
     Subscription,
     SubscriptionPlatform,
     SubscriptionStatus,
@@ -539,6 +540,10 @@ class SubscriptionService:
         """
         Main verification flow called from the /subscriptions/verify endpoint.
         Validates with Apple/Google, upserts subscription, logs event, grants badge.
+
+        A live subscription recorded on another account moves to user_id:
+        only the store account that paid can restore it, so this is the same
+        person on a new account. It is on one account at a time.
         """
         if platform == SubscriptionPlatform.APPLE:
             if not transaction_id:
@@ -587,6 +592,12 @@ class SubscriptionService:
                 f"subscription_id={subscription.id}, leaving it unchanged"
             )
         elif subscription:
+            if subscription.user_id != user_id and store_status in PREMIUM_STATUSES:
+                log.info(
+                    f"Verification: moving subscription_id={subscription.id} "
+                    f"from user_id={subscription.user_id} to user_id={user_id}"
+                )
+                subscription.user_id = user_id  # committed by update_status
             subscription_crud.update_status(
                 db, subscription, store_status,
                 expires_at=verified.get("expires_date"),

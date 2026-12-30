@@ -14,6 +14,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
+from app.crud.subscription import subscription_crud
 from app.database.base_class import Base
 from app.models import Subscription, SubscriptionEvent, User
 from app.models.subscription import SubscriptionEventType, SubscriptionPlatform, SubscriptionStatus
@@ -46,6 +47,14 @@ class SubscriptionTestCase(unittest.TestCase):
         self.user = User(nickname="owner", email="owner@example.com", password="test", is_active=True)
         self.db.add(self.user)
         self.db.commit()
+
+    def switch_account(self):
+        """Go on as the same person signed in to a new account; returns the old one."""
+        old = self.user
+        self.user = User(nickname="new", email="new@example.com", password="test", is_active=True)
+        self.db.add(self.user)
+        self.db.commit()
+        return old
 
     def add_subscription(self, **fields):
         subscription = Subscription(user_id=self.user.id, **fields)
@@ -135,6 +144,29 @@ class AppleVerificationTests(SubscriptionTestCase):
         self.assertEqual(subscription.product_id, "supporter_tier1_monthly")
         self.assertLess(abs(subscription.expires_at - FUTURE.replace(tzinfo=None)), timedelta(seconds=1))
         self.assertEqual(self.user.supporter, 1)
+
+    def test_restoring_on_another_account_moves_a_live_subscription(self):
+        self.transaction("tx-1", FUTURE)
+        self.statuses = (AppleStatus.ACTIVE, "tx-1")
+        subscription = self.verify("tx-1")
+        old = self.switch_account()
+
+        self.assertEqual(self.verify("tx-1").id, subscription.id)
+
+        self.assertEqual(self.db.query(Subscription).count(), 1)
+        self.assertEqual(subscription.user_id, self.user.id)
+        self.assertTrue(self.user.is_premium)
+        self.assertFalse(old.is_premium)
+
+    def test_restoring_on_another_account_leaves_an_expired_subscription(self):
+        self.transaction("tx-1", PAST)
+        self.statuses = (AppleStatus.EXPIRED, "tx-1")
+        subscription = self.verify("tx-1")
+        old = self.switch_account()
+
+        self.verify("tx-1")
+
+        self.assertEqual(subscription.user_id, old.id)
 
     def test_falls_back_to_transaction_dates_when_status_unavailable(self):
         self.statuses = None
@@ -259,6 +291,44 @@ class GoogleTests(SubscriptionTestCase):
         self.assertEqual(first.purchase_token, "tok-C")
         self.assertEqual(first.product_id, "supporter_tier2_monthly")
         self.assertEqual(first.status, SubscriptionStatus.ACTIVE)
+
+    def test_restoring_on_another_account_moves_a_live_subscription(self):
+        self.purchase("tok-A")
+        subscription = self.verify("tok-A")
+        old = self.switch_account()
+        # A newer, expired subscription must not hide the one moved here.
+        self.purchase("tok-own", state="SUBSCRIPTION_STATE_EXPIRED", expires=PAST)
+        self.verify("tok-own")
+
+        self.verify("tok-A")
+
+        self.assertEqual(subscription.user_id, self.user.id)
+        self.assertEqual(subscription_crud.get_by_user_id(self.db, self.user.id).id, subscription.id)
+        self.assertTrue(self.user.is_premium)
+        self.assertIsNone(subscription_crud.get_by_user_id(self.db, old.id))
+        self.assertFalse(old.is_premium)
+
+    def test_replaced_token_on_another_account_does_not_move_the_subscription(self):
+        self.purchase("tok-A")
+        subscription = self.verify("tok-A")
+        self.purchase("tok-A", state="SUBSCRIPTION_STATE_EXPIRED", expires=PAST)
+        self.purchase("tok-B", linked="tok-A")
+        self.verify("tok-B")
+        old = self.switch_account()
+
+        self.verify("tok-A")
+
+        self.assertEqual(subscription.user_id, old.id)
+
+    def test_webhook_does_not_move_the_subscription(self):
+        self.purchase("tok-A")
+        subscription = self.verify("tok-A")
+        old = self.switch_account()
+
+        self.webhook("tok-A", 2)
+
+        self.db.refresh(subscription)
+        self.assertEqual(subscription.user_id, old.id)
 
     def test_late_notification_for_replaced_token_is_ignored(self):
         self.purchase("tok-A")

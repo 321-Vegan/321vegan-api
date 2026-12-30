@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.crud.base import CRUDRepository
 from app.models.subscription import (
+    PREMIUM_STATUSES,
     Subscription,
     SubscriptionEvent,
     SubscriptionStatus,
@@ -21,13 +22,21 @@ class SubscriptionCRUDRepository(CRUDRepository):
     def get_active_by_user_id(self, db: Session, user_id: int) -> Optional[Subscription]:
         return db.query(self._model).filter(
             self._model.user_id == user_id,
-            self._model.status.in_([SubscriptionStatus.ACTIVE, SubscriptionStatus.GRACE_PERIOD])
+            self._model.status.in_(PREMIUM_STATUSES)
         ).first()
 
     def get_by_user_id(self, db: Session, user_id: int) -> Optional[Subscription]:
+        """
+        The user's subscription: one giving premium access first, then the
+        latest. A subscription moved from another account can be older than
+        an expired one the user already had.
+        """
         return db.query(self._model).filter(
             self._model.user_id == user_id
-        ).order_by(self._model.created_at.desc()).first()
+        ).order_by(
+            self._model.status.in_(PREMIUM_STATUSES).desc(),
+            self._model.created_at.desc(),
+        ).first()
 
     def get_by_original_transaction_id(self, db: Session, original_transaction_id: str) -> Optional[Subscription]:
         return self.get_one(db, self._model.original_transaction_id == original_transaction_id)

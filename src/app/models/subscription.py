@@ -18,6 +18,10 @@ class SubscriptionStatus(str, enum.Enum):
     PAUSED = "paused"
 
 
+# Statuses that give premium access.
+PREMIUM_STATUSES = (SubscriptionStatus.ACTIVE, SubscriptionStatus.GRACE_PERIOD)
+
+
 class SubscriptionEventType(str, enum.Enum):
     INITIAL_PURCHASE = "initial_purchase"
     RENEWAL = "renewal"
