@@ -171,8 +171,10 @@ def suggest_brands_from_ean(
     """
     suggestions = []
     for brand, product_count, prefix_length in brand_crud.suggest_by_ean(db, ean):
+        # from_attributes=True: propagates to the nested parent brand, which
+        # the BrandOut config alone doesn't cover when validating directly
         suggestions.append(BrandEanSuggestion(
-            **BrandOut.model_validate(brand).model_dump(),
+            **BrandOut.model_validate(brand, from_attributes=True).model_dump(),
             product_count=product_count,
             prefix_length=prefix_length,
         ))
