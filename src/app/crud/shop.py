@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 from sqlalchemy import func, distinct
 from app.crud.base import CRUDRepository
+from app.crud.product_category import category_visibility_clauses
 from app.crud.retail_chain import retail_chain_crud
+from app.models.interesting_product import InterestingProduct
 from app.models.shop import Shop
 from app.models.scan_event import ScanEvent
 from app.models.product_not_found_report import ProductNotFoundReport
@@ -287,6 +289,10 @@ class ShopCRUDRepository(CRUDRepository):
         the last sighting for that EAN are considered relevant (a sighting
         after a report proves restocking).
 
+        Products no longer in the Vegandex (deleted, or in an unpublished
+        category) are left out: the app only has their EAN to show. Their scans
+        and reports are kept, so they come back with the product.
+
         Parameters:
             db (Session): The database session.
             shop_id (int): The shop ID.
@@ -329,6 +335,14 @@ class ShopCRUDRepository(CRUDRepository):
         eans = set(scans)
         if include_reported:
             eans |= set(found_reports)
+        eans = {
+            ean for (ean,) in db.query(InterestingProduct.ean).filter(
+                InterestingProduct.ean.in_(eans),
+                *category_visibility_clauses(
+                    InterestingProduct.category_id, include_unpublished=False
+                ),
+            )
+        }
 
         now = datetime.now()
         summaries: list[tuple[datetime, dict]] = []
