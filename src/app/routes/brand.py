@@ -10,7 +10,7 @@ from app.database.db import get_db
 from app.log import get_logger
 from app.models import Brand, User
 from app.routes.interesting_product import _interesting_products_cache
-from app.schemas.brand import BrandCreate, BrandMerge, BrandOut, BrandUpdate, BrandOutPaginated, BrandFilters, BrandLookalikeFilter
+from app.schemas.brand import BrandCreate, BrandMerge, BrandOut, BrandUpdate, BrandOutPaginated, BrandFilters, BrandLookalikeFilter, BrandEanSuggestion
 from app.services.file_service import file_service
 
 log = get_logger(__name__)
@@ -140,6 +140,45 @@ def fetch_brand_by_name(name_param: BrandLookalikeFilter = Depends(), db: Sessio
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Brand with name {name} not found"
         )
     return brand
+
+
+@router.get(
+    "/suggest-from-ean",
+    response_model=List[BrandEanSuggestion],
+    status_code=status.HTTP_200_OK,
+)
+def suggest_brands_from_ean(
+    ean: str = Query(..., pattern=r"^\d{13}$"),
+    db: Session = Depends(get_db),
+) -> List[BrandEanSuggestion]:
+    """
+    Suggest brands likely to own a product with the given EAN.
+
+    EAN prefixes are assigned by GS1 to companies, so brands of products
+    sharing a prefix with the EAN are likely to own it. The brands with
+    the most matching products come first, as suggestions ranked by
+    confidence. An empty list is a normal answer: it means no brand of
+    the database is likely to own the product.
+
+    Parameters:
+        ean (str): The 13-digit EAN of the product.
+        db (Session): The database session.
+
+    Returns:
+        List[BrandEanSuggestion]: The suggested brands, most matching
+            products first, with their number of matching products and
+            the EAN prefix length matched on.
+    """
+    suggestions = []
+    for brand, product_count, prefix_length in brand_crud.suggest_by_ean(db, ean):
+        # from_attributes=True: propagates to the nested parent brand, which
+        # the BrandOut config alone doesn't cover when validating directly
+        suggestions.append(BrandEanSuggestion(
+            **BrandOut.model_validate(brand, from_attributes=True).model_dump(),
+            product_count=product_count,
+            prefix_length=prefix_length,
+        ))
+    return suggestions
 
 
 @router.get(

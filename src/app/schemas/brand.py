@@ -121,3 +121,10 @@ class BrandFilters(BaseModel):
 
 class BrandLookalikeFilter(BaseModel):
     name: str = Field(Query(..., min_length=1))
+
+
+class BrandEanSuggestion(BrandOut):
+    # The number of the brand's products sharing the EAN prefix
+    product_count: int
+    # The EAN prefix length the suggestion matched on
+    prefix_length: int
