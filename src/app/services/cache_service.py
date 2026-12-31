@@ -10,19 +10,19 @@ class TTLCache:
 
     def __init__(self, ttl_seconds: int) -> None:
         self._ttl_seconds = ttl_seconds
-        self._store: dict[Hashable, tuple[float, Any]] = {}
+        self._store: dict[Hashable, tuple[float, int | None, Any]] = {}
         self._lock = threading.Lock()
 
-    def get_or_set(self, key: Hashable, compute: Callable[[], Any]) -> Any:
+    def get_or_set(self, key: Hashable, compute: Callable[[], Any], *, revision: int | None = None) -> Any:
         now = time.monotonic()
         with self._lock:
             cached = self._store.get(key)
-            if cached is not None and cached[0] > now:
-                return cached[1]
+            if cached is not None and cached[0] > now and cached[1] == revision:
+                return cached[2]
 
         value = compute()
         with self._lock:
-            self._store[key] = (now + self._ttl_seconds, value)
+            self._store[key] = (now + self._ttl_seconds, revision, value)
         return value
 
     def clear(self) -> None:

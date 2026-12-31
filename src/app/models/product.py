@@ -44,6 +44,12 @@ class Product(Base):
     description = Column(Text)
     problem_description = Column(Text)
     image = Column(String, nullable=True)
+    featured_photo = Column(String, nullable=True)
+    is_bio = Column(Boolean, nullable=True)
+    category_id = Column(Integer, ForeignKey("product_categories.id", ondelete="RESTRICT"), index=True)
+    category = relationship("ProductCategory")
+    retail_chains = relationship("RetailChain", secondary="product_retail_chains",
+                                 order_by="RetailChain.id", passive_deletes=True)
     brand_answer = Column(String, nullable=True)
     brand_id = Column(Integer, ForeignKey("brands.id"))
     brand = relationship("Brand", back_populates="products")

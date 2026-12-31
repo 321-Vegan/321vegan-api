@@ -20,7 +20,7 @@ class InterestingProductCRUDRepository(CRUDRepository):
                 Product.checkings),
         )
 
-    def get_by_ean(self, db: Session, ean: str) -> Optional[InterestingProduct]:
+    def get_by_ean(self, db: Session, ean: str, *clauses) -> Optional[InterestingProduct]:
         """
         Get an interesting product by EAN.
 
@@ -31,7 +31,7 @@ class InterestingProductCRUDRepository(CRUDRepository):
         Returns:
             Optional[InterestingProduct]: The product found by EAN, or None if not found.
         """
-        return self.get_one(db, self._model.ean == ean)
+        return self.get_one(db, self._model.ean == ean, *clauses)
 
 
 interesting_product_crud = InterestingProductCRUDRepository(model=InterestingProduct)

@@ -3,6 +3,7 @@ from fastapi import Query
 from typing import List, Literal, Optional
 from app.schemas.brand import Brand
 from app.schemas.checking import CheckingOutForProduct
+from app.schemas.retail_chain import RetailChainOut
 from datetime import datetime, timezone
 
 
@@ -27,6 +28,9 @@ class ProductBase(BaseModel):
     image: Optional[str] = None
     brand_answer: Optional[str] = None
     interesting_product_id: Optional[int] = None
+    category_id: Optional[int] = Field(None, description="Create the product uncategorized, upload its featured photo, then assign a Vegandex subcategory ID. Send null to clear the category.")
+    is_bio: Optional[bool] = None
+    retail_chain_ids: list[int] = Field(default_factory=list)
 
 
 class ProductCreate(ProductBase):
@@ -37,8 +41,14 @@ class ProductUpdate(ProductBase):
     pass
 
 
+class ProductCategoryAssignment(BaseModel, extra="forbid"):
+    """Assign or clear a subcategory without resubmitting the product's barcode."""
+    category_id: int | None
+
+
 class ProductFile(BaseModel):
     image: Optional[str] = None
+    featured_photo: Optional[str] = None
 
 
 class ProductBrandAnswerFile(BaseModel):
@@ -72,6 +82,10 @@ class ProductOut(BaseModel):
     last_requested_by: Optional[str] = None
     image: Optional[str] = None
     brand_answer: Optional[str] = None
+    category_id: Optional[int] = None
+    is_bio: Optional[bool] = None
+    featured_photo: Optional[str] = None
+    retail_chains: list[RetailChainOut] = Field(default_factory=list)
 
     class Config:
         from_attributes = True
@@ -121,6 +135,9 @@ class ProductOutCount(BaseModel):
 
 
 class ProductFilters(BaseModel):
+    category_id: Optional[int] = None
+    is_bio: Optional[bool] = None
+    retail_chain_id: Optional[int] = None
     ean: Optional[str] = None
     ean__ne: Optional[str] = None
     name: Optional[str] = None

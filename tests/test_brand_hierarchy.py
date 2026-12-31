@@ -11,6 +11,7 @@ from app.models import (
     Brand, BrandCriterionScore, Category, Checking, Criterion,
     InterestingProduct, Product, ProductCategory, User,
 )
+from app.models.retail_chain import RetailChain, product_retail_chains
 from app.routes.brand import update_brand
 from app.schemas.brand import BrandOut, BrandUpdate
 from app.schemas.product import ProductOut
@@ -26,6 +27,7 @@ class BrandHierarchyTestCase(unittest.TestCase):
             Base.metadata.create_all(connection, tables=[
                 User.__table__, Brand.__table__, ProductCategory.__table__,
                 InterestingProduct.__table__, Product.__table__, Checking.__table__,
+                RetailChain.__table__, product_retail_chains,
                 Category.__table__, Criterion.__table__, BrandCriterionScore.__table__,
             ])
         self.db = Session(engine)
