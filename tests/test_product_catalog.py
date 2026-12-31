@@ -81,7 +81,7 @@ class ProductCatalogTests(unittest.TestCase):
 
     def catalog_client(self, role=UserRole.CONTRIBUTOR):
         tables = ["api_clients", "users", "brands", "product_categories", "interesting_products", "products",
-                  "retail_chains", "product_retail_chains", "checkings", "product_edits", "product_locks"]
+                  "retail_chains", "product_retail_chains", "checkings", "product_edits", "product_locks", "shops"]
         Base.metadata.create_all(self.connection, tables=[Base.metadata.tables[t] for t in tables])
 
         session = sessionmaker(self.connection, autoflush=False, join_transaction_mode="create_savepoint")
@@ -183,18 +183,19 @@ class ProductCatalogTests(unittest.TestCase):
             self.sql("INSERT INTO products (ean, category_id, featured_photo, state) VALUES (%s, %s, 'oat.jpg', 'PUBLISHED')",
                      (str(category), category))
         preview = client.get(path + "/deletion-preview").json()
-        self.assertEqual(preview, {"affected_product_count": 2, "child_category_count": 1, "has_interesting_products": False})
-        confirmed = {"expected_product_count": 2, "expected_child_count": 1}
+        self.assertEqual(preview, {"affected_product_count": 1, "child_category_count": 1, "has_interesting_products": False})
+        confirmed = {"expected_product_count": 1, "expected_child_count": 1}
         self.sql("INSERT INTO products (ean, category_id, featured_photo) VALUES ('later', %s, 'new.jpg')", (self.category_id,))
         self.assertEqual(client.delete(path, params=confirmed).status_code, 409)
         self.assertEqual(self.sql("SELECT count(category_id) FROM products").scalar_one(), 4)
 
-        confirmed["expected_product_count"] = 3
+        confirmed["expected_product_count"] = 2
         self.assertEqual(client.delete(path, params=confirmed).status_code, 204)
         self.assertIsNone(self.sql("SELECT parent_category_id FROM product_categories WHERE id=%s", (child,)).scalar_one())
-        self.assertEqual(self.sql("SELECT ean, category_id FROM products WHERE category_id IS NOT NULL").all(),
-                         [(str(grandchild), grandchild)])
-        self.assertEqual(self.sql("SELECT count(*) FROM product_edits WHERE user_id=%s", (self.editor_id,)).scalar_one(), 3)
+        # The children keep their products, even the one that became a root
+        self.assertEqual(self.sql("SELECT ean, category_id FROM products WHERE category_id IS NOT NULL ORDER BY id").all(),
+                         [(str(child), child), (str(grandchild), grandchild)])
+        self.assertEqual(self.sql("SELECT count(*) FROM product_edits WHERE user_id=%s", (self.editor_id,)).scalar_one(), 2)
 
     def test_interesting_product_blocks_category_deletion(self):
         client = self.catalog_client(role=UserRole.ADMIN)
@@ -239,12 +240,12 @@ class ProductCatalogTests(unittest.TestCase):
             s3.delete_object.assert_not_called()
             self.assertEqual(client.delete(photo).status_code, 204)
 
-    def test_assignment_requires_a_featured_photo_and_a_subcategory(self):
+    def test_assignment_requires_a_featured_photo_and_works_at_any_level(self):
         client = self.catalog_client()
         category = {"category_id": self.category_id}
         invalid = client.post("/products/", json={"ean": "001", **category, "featured_photo": "fake.webp"})
         self.assertEqual(invalid.status_code, 400)
-        product = client.post("/products/", json={"ean": "001", "image": "original.webp"}).json()
+        product = client.post("/products/", json={"ean": "001", "image": "original.webp", "status": "VEGAN"}).json()
         path = f"/products/{product['id']}"
         self.assertEqual(client.put(path, json=category).status_code, 400)
         photo = path + "/featured-photo"
@@ -252,7 +253,7 @@ class ProductCatalogTests(unittest.TestCase):
             first = client.post(photo, files=image_file()).json()
             self.assertEqual(first["image"], "original.webp")
             self.assertTrue(first["featured_photo"].startswith(f"products/featured/{product['id']}/"))
-            self.assertEqual(client.put(path, json={"category_id": self.root_id}).status_code, 400)
+            self.assertEqual(client.put(path, json={"category_id": self.root_id}).status_code, 200)
             self.assertEqual(client.put(path, json=category).status_code, 200)
             self.assertEqual(client.delete(photo).status_code, 409)
             s3.delete_object.assert_not_called()
@@ -262,7 +263,7 @@ class ProductCatalogTests(unittest.TestCase):
         root = f"/product-categories/{self.root_id}"
         child = f"/product-categories/{self.category_id}"
         self.assertEqual(client.put(root, json={"parent_category_id": self.category_id}).status_code, 400)
-        self.assertEqual(client.put(child, json={"parent_category_id": None}).status_code, 409)
+        self.assertEqual(client.put(child, json={"parent_category_id": None}).status_code, 200)
 
     def test_category_only_edits_preserve_the_latest_ean_and_publication_state(self):
         client = self.catalog_client()
@@ -282,8 +283,48 @@ class ProductCatalogTests(unittest.TestCase):
 
         for invalid in ({"name": "New"}, {"ean": None}, {"ean": ""}):
             self.assertEqual(client.put(path, json={"category_id": None, **invalid}).status_code, 422)
+        self.assertEqual(client.put(path, json={}).status_code, 422)
         changed = client.put(path, json={"ean": "003", "category_id": self.category_id}).json()
         self.assertEqual(changed["state"], "WAITING_PUBLISH")
+
+    def test_only_a_vegan_product_can_be_assigned_a_category(self):
+        client = self.catalog_client()
+        path = f"/products/{client.post('/products/', json={'ean': '001', 'status': 'NON_VEGAN'}).json()['id']}"
+        self.sql("UPDATE products SET featured_photo='milk.webp'")
+        category = {"category_id": self.category_id}
+        self.assertEqual(client.put(path, json=category).status_code, 400)
+        self.assertEqual(client.put(path, json={"ean": "001", "status": "VEGAN", **category}).status_code, 200)
+        # The verdict can still change afterwards
+        self.assertEqual(client.put(path, json={"ean": "001", "status": "NON_VEGAN", **category}).status_code, 200)
+
+    def test_search_by_barcode_or_words_of_the_name_and_brand(self):
+        client = self.catalog_client()
+        brand = self.sql("INSERT INTO brands (name) VALUES (%s) RETURNING id", ("Végé 100%",)).scalar_one()
+        for ean, name, brand_id in (("0012345678905", "Crème de coco", None), ("222", "Grande crème", brand),
+                                    ("333", "Crème", brand), ("444", None, None)):
+            self.assertEqual(client.post("/products/", json={"ean": ean, "name": name, "brand_id": brand_id}).status_code, 201)
+
+        def search(term, **filters):
+            return [p["ean"] for p in client.get("/products/search", params={"search": term, **filters}).json()["items"]]
+
+        for barcode in ("0012345678905", "12345678905", "12 345 678 905"):
+            self.assertEqual(search(barcode), ["0012345678905"], barcode)
+        self.assertEqual(search("CREME"), ["333", "0012345678905", "222"])
+        self.assertEqual(search("vege creme"), ["333", "222"])
+        self.assertEqual(search("creme", brand___id=brand), ["333", "222"])
+        self.assertEqual(search("100%"), ["333", "222"])
+        self.assertEqual(search("cr_me"), [])
+
+    def test_catalog_missing_only_concerns_filed_products(self):
+        client = self.catalog_client()
+        chain = client.post("/retail-chains/", json={"name": "Market"}).json()["id"]
+        for ean, bio, chains in (("1", None, []), ("2", True, []), ("3", None, [chain]), ("4", False, [chain]), ("5", None, [])):
+            client.post("/products/", json={"ean": ean, "is_bio": bio, "retail_chain_ids": chains})
+        self.sql("UPDATE products SET category_id=%s, featured_photo='a.webp' WHERE ean <> '5'", (self.category_id,))
+        for missing, eans in {"bio": {"1", "3"}, "retail_chains": {"1", "2"}, "any": {"1", "2", "3"}}.items():
+            page = client.get("/products/search", params={"catalog_missing": missing}).json()
+            self.assertEqual({p["ean"] for p in page["items"]}, eans, missing)
+            self.assertEqual(page["total"], len(eans))
 
     def test_retail_chain_assignment_filters_and_history(self):
         client = self.catalog_client()
@@ -292,7 +333,10 @@ class ProductCatalogTests(unittest.TestCase):
         product = client.post("/products/", json={
             "ean": "001", "is_bio": False, "retail_chain_ids": [second["id"], chain["id"], chain["id"]],
         }).json()
-        self.assertEqual(product["retail_chains"], [chain, second])
+        for name, expected in (("MARKET Lyon", chain["id"]), ("Chez Paul", None)):
+            self.assertEqual(client.get("/retail-chains/match", params={"name": name}).json(),
+                             {"retail_chain_id": expected})
+        self.assertEqual([c["id"] for c in product["retail_chains"]], [chain["id"], second["id"]])
         path = f"/products/{product['id']}"
         self.sql("UPDATE products SET category_id=%s, featured_photo='milk.webp', state='PUBLISHED' WHERE id=%s",
                  (self.category_id, product["id"]))
@@ -303,10 +347,13 @@ class ProductCatalogTests(unittest.TestCase):
         self.assertEqual([item["ean"] for item in items], ["001"])
         self.assertEqual(client.delete(f"/retail-chains/{chain['id']}").status_code, 409)
         self.assertEqual(client.put(path, json={"ean": "001", "retail_chain_ids": [-1]}).status_code, 400)
+        labelled = client.put(path, json={"is_bio": True, "retail_chain_ids": [second["id"]]}).json()
+        self.assertEqual((labelled["state"], labelled["is_bio"], labelled["category_id"]),
+                         ("PUBLISHED", True, self.category_id))
         cleared = client.put(path, json={"ean": "001", "category_id": None, "retail_chain_ids": []}).json()
-        self.assertEqual(cleared["state"], "WAITING_PUBLISH")
+        self.assertEqual(cleared["state"], "PUBLISHED")
         self.assertEqual(cleared["retail_chains"], [])
         edit = client.get(path + "/history").json()[0]
-        self.assertEqual(edit["before"]["retail_chain_ids"], [chain["id"], second["id"]])
+        self.assertEqual(edit["before"]["retail_chain_ids"], [second["id"]])
         self.assertEqual(edit["after"]["retail_chain_ids"], [])
         self.assertEqual(client.delete(f"/retail-chains/{chain['id']}").status_code, 204)

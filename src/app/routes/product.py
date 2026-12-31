@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.routes.dependencies import get_current_active_user, get_pagination_params, get_sort_by_params, RoleChecker, get_current_active_user_or_client
 from app.crud import product_crud, product_lock_crud
-from app.crud.product import InvalidProductAssignment, brand_contact_clause
+from app.crud.product import InvalidProductAssignment, brand_contact_clause, catalog_missing_clause
 from app.crud.user import user_crud
 from app.database.db import get_db
 from app.log import get_logger
@@ -15,7 +15,7 @@ from app.models import ApiClient, Product, ProductLock, User
 from app.models.product import ProductState, ProductStatus
 from app.models.user import UserRole
 from app.schemas.product import (
-    ProductBrandAnswerFile, ProductCategoryAssignment, ProductCreate, ProductEditOut,
+    ProductBrandAnswerFile, ProductCatalogUpdate, ProductCreate, ProductEditOut,
     ProductFile, ProductFilters, ProductLockOut, ProductOut, ProductOutCount,
     ProductOutPaginated, ProductUpdate,
 )
@@ -64,7 +64,7 @@ def allowed_state(
     - an admin: the requested state;
     - a contributor (or a moderator): any state but PUBLISHED, which waits
       for the admin (WAITING_PUBLISH), as do edits to published products
-      other than category-only changes;
+      other than its category, organic label and retail chains;
     - anyone else (a user, an API client such as the app): CREATED, the
       product waits for verification.
 
@@ -97,14 +97,16 @@ def _with_allowed_state(data, schema, caller, current=None):
     return schema(**values)
 
 
-def _category_only_update(product: Product, update: ProductUpdate) -> bool:
-    """Ignore echoed values when deciding whether a category edit needs review."""
-    if "category_id" not in update.model_fields_set:
+CATALOG_FIELDS = set(ProductCatalogUpdate.model_fields)
+
+
+def _catalog_only_update(product: Product, update: ProductUpdate) -> bool:
+    """Whether only the category, the organic label or the retail chains change:
+    they don't touch the vegan verdict, so they need no review. Echoed values
+    are ignored."""
+    if not CATALOG_FIELDS & update.model_fields_set:
         return False
-    values = update.model_dump(exclude_unset=True, exclude={"category_id", "last_modified_by"})
-    chain_ids = values.pop("retail_chain_ids", None)
-    if chain_ids is not None and set(chain_ids) != {chain.id for chain in product.retail_chains}:
-        return False
+    values = update.model_dump(exclude_unset=True, exclude={*CATALOG_FIELDS, "last_modified_by"})
     return all(getattr(product, field) == value for field, value in values.items())
 
 
@@ -185,6 +187,7 @@ def fetch_paginated_products(
 
     If the `brand___name__lookalike` filter is provided, products are ranked by similarity to the brand name
     (exact > prefix > contains > fuzzy) and the order by parameters are ignored.
+    The `search` filter also ranks the products, see ProductCRUDRepository.search.
     All other filters are applied in the database query.
 
     Parameters:
@@ -209,9 +212,15 @@ def fetch_paginated_products(
     clauses = []
     if "brand_contact" in filter_dict:
         clauses.append(brand_contact_clause(filter_dict.pop("brand_contact")))
+    if "catalog_missing" in filter_dict:
+        clauses.append(catalog_missing_clause(filter_dict.pop("catalog_missing")))
 
+    if "search" in filter_dict:
+        products, total = product_crud.search(
+            db, filter_dict.pop("search"), skip=page, limit=size, clauses=clauses, **filter_dict
+        )
     # check if `brand___name__lookalike` is in query
-    if "brand___name__lookalike" in filter_dict:
+    elif "brand___name__lookalike" in filter_dict:
         brand_name = filter_dict.pop("brand___name__lookalike")
         products, total = product_crud.get_many_ranked(
             db, 'brand___name', brand_name, skip=page, limit=size, clauses=clauses, **filter_dict
@@ -426,17 +435,17 @@ def create_product(
 )
 def update_product(
     id: int,
-    product_update: ProductUpdate | ProductCategoryAssignment,
+    product_update: ProductUpdate | ProductCatalogUpdate,
     db: Session = Depends(get_db),
     active_user: User = Depends(get_current_active_user),
 ):
     """
-    Update a product by its ID. Assigning, moving or clearing its category
-    preserves the publication state when no other product details change.
+    Update a product by its ID. Editing its category, organic label or retail
+    chains preserves the publication state when no other product details change.
 
     Parameters:
         id (int): The ID of the product to be updated.
-        product_update: The updated product data, or just category_id to assign or clear a subcategory.
+        product_update: The updated product data, or just category_id, is_bio or retail_chain_ids.
         db (Session, optional): The database session.
             Defaults to Depends(get_db).
 
@@ -450,7 +459,7 @@ def update_product(
             the product in the database.
     """
     product = _product_for_edit(db, id, active_user)
-    if isinstance(product_update, ProductUpdate) and not _category_only_update(product, product_update):
+    if isinstance(product_update, ProductUpdate) and not _catalog_only_update(product, product_update):
         product_update = _with_allowed_state(
             product_update, ProductUpdate, active_user, product.state)
     try:

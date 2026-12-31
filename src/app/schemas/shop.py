@@ -30,10 +30,12 @@ class ShopUpdate(BaseModel):
     osm_type: Optional[str] = None
     shop_type: Optional[str] = None
     validated: Optional[bool] = None
+    retail_chain_id: Optional[int] = None
 
 
 class ShopInDB(ShopBase):
     id: int
+    retail_chain_id: Optional[int] = None
     created_by: Optional[int] = None
     validated: bool
     created_at: datetime
@@ -81,4 +83,5 @@ class ShopFilters(BaseModel):
     city: Optional[str] = None
     country: Optional[str] = None
     shop_type: Optional[str] = None
+    retail_chain_id: Optional[int] = None
     validated: Optional[bool] = None

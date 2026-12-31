@@ -1,18 +1,20 @@
 import enum
+import unicodedata
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 from app.log import get_logger
 from app.crud.base import CRUDRepository
+from app.crud.filters import buildQueryFilters
 from app.models.brand import Brand
-from app.models.product import Product
+from app.models.product import Product, ProductStatus
 from app.models.product_category import ProductCategory
 from app.models.product_edit import ProductEdit
 from app.models.product_lock import ProductLock
 from app.models.retail_chain import RetailChain
 from app.models.user import User
-from app.schemas.product import ProductBrandAnswerFile, ProductCategoryAssignment, ProductCreate, ProductFile, ProductUpdate
+from app.schemas.product import ProductBrandAnswerFile, ProductCatalogUpdate, ProductCreate, ProductFile, ProductUpdate
 
 log = get_logger(__name__)
 
@@ -52,22 +54,50 @@ def _snapshot(product: Product) -> dict:
     return {field: _json_value(getattr(product, field)) for field in HISTORY_FIELDS}
 
 
+def _plain_text(column):
+    """The SQL text without case nor accents, compared to _plain_words()."""
+    text = func.replace(func.lower(column), "œ", "oe")
+    return func.translate(text, "àáâäãåçèéêëìíîïñòóôöõùúûüÿ’", "aaaaaaceeeeiiiinooooouuuuy'")
+
+
+def _plain_words(term: str) -> list[str]:
+    decomposed = unicodedata.normalize("NFKD", term.lower().replace("œ", "oe").replace("’", "'"))
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).split()
+
+
+def catalog_missing_clause(missing: str):
+    """
+    Builds a SQL clause finding the products filed in a category (the
+    alternatives) that still lack information.
+
+    Parameters:
+        missing (str): "bio" (organic or not), "retail_chains" or "any" of the two.
+
+    Returns:
+        The SQL clause.
+    """
+    lacks = {"bio": Product.is_bio.is_(None), "retail_chains": ~Product.retail_chains.any()}
+    return Product.category_id.is_not(None) & (or_(*lacks.values()) if missing == "any" else lacks[missing])
+
+
 class InvalidProductAssignment(ValueError):
     pass
 
 
-def _validate_category_assignment(db: Session, category_id: int, featured_photo: str | None) -> None:
+def _validate_category_assignment(
+    db: Session, category_id: int, featured_photo: str | None, status: ProductStatus | str | None,
+) -> None:
+    if status != ProductStatus.VEGAN:
+        raise InvalidProductAssignment("Only a vegan product can be assigned a product category.")
     if not (featured_photo or "").strip():
         raise InvalidProductAssignment("Upload a featured photo before assigning a product category.")
     category = db.execute(
-        select(ProductCategory.parent_category_id)
+        select(ProductCategory.id)
         .where(ProductCategory.id == category_id)
         .with_for_update(read=True)
     ).one_or_none()
     if category is None:
         raise InvalidProductAssignment(f"Unknown product category ID: {category_id}")
-    if category.parent_category_id is None:
-        raise InvalidProductAssignment("Choose a subcategory for the product. This category has no parent.")
 
 
 def _get_retail_chains(db: Session, ids: list[int]) -> list[RetailChain]:
@@ -178,6 +208,40 @@ class ProductCRUDRepository(CRUDRepository):
     def get_by_id(self, db: Session, id: int) -> Optional[Product]:
         return self.get_one(db, self._model.id == id)
 
+    def search(
+        self, db: Session, term: str, *, skip: int = 0, limit: int = 100, clauses: Sequence = (), **filters,
+    ) -> Tuple[List[Product], int]:
+        """
+        Find products by barcode, or by words that are all in their name or
+        their brand's name, whatever the case and the accents. The names
+        starting with the term come first, then the shortest ones.
+
+        Parameters:
+            db (Session): The database session.
+            term (str): What the user typed.
+            skip (int): Number of records to skip.
+            limit (int): Maximum number of records to retrieve.
+            clauses (Sequence): Extra SQLAlchemy filter clauses.
+            **filters: Additional filters forwarded to buildQueryFilters.
+
+        Returns:
+            Tuple[List[Product], int]: The products of the page and the total count.
+        """
+        query = buildQueryFilters(Product, self._query(db), filters).filter(*clauses)
+        name = _plain_text(Product.name)
+        words = _plain_words(term)
+        digits = "".join(words)
+        order = ()
+        if digits.isdecimal() and len(digits) >= 6:
+            # A barcode may be stored with or without its leading zeros
+            query = query.filter(Product.ean.contains(digits.lstrip("0")))
+        else:
+            for word in words:
+                brands = select(Brand.id).where(_plain_text(Brand.name).contains(word, autoescape=True))
+                query = query.filter(or_(name.contains(word, autoescape=True), Product.brand_id.in_(brands)))
+            order = (name.startswith(" ".join(words), autoescape=True).desc().nulls_last(), func.length(Product.name))
+        return query.order_by(*order, Product.id).offset(skip).limit(limit).all(), query.count()
+
     def get_for_update(self, db: Session, id: int) -> Optional[Product]:
         return db.query(Product).filter(Product.id == id, NOT_DELETED).with_for_update().first()
 
@@ -226,7 +290,8 @@ class ProductCRUDRepository(CRUDRepository):
             self._model.date_deleted.is_not(None),
         ).with_for_update().first()
         if obj_create.category_id is not None:
-            _validate_category_assignment(db, obj_create.category_id, deleted.featured_photo if deleted else None)
+            _validate_category_assignment(
+                db, obj_create.category_id, deleted.featured_photo if deleted else None, obj_create.status)
         chains = _get_retail_chains(db, obj_create.retail_chain_ids)
         if deleted is not None:
             db_obj = self._restore(db, deleted, obj_create_data, chains, user)
@@ -325,7 +390,7 @@ class ProductCRUDRepository(CRUDRepository):
         self,
         db: Session,
         db_obj: Product,
-        obj_update: ProductUpdate | ProductCategoryAssignment | ProductFile | ProductBrandAnswerFile,
+        obj_update: ProductUpdate | ProductCatalogUpdate | ProductFile | ProductBrandAnswerFile,
         user: User,
         increment_modified: bool = True,
     ) -> Product:
@@ -351,8 +416,10 @@ class ProductCRUDRepository(CRUDRepository):
         obj_update_data = obj_update.model_dump(exclude_unset=True)
         chain_ids = obj_update_data.pop("retail_chain_ids", None)
         category_id = obj_update_data.get("category_id")
-        if category_id is not None:
-            _validate_category_assignment(db, category_id, db_obj.featured_photo)
+        # Sent back unchanged with other edits: nothing is assigned
+        if category_id is not None and category_id != db_obj.category_id:
+            _validate_category_assignment(
+                db, category_id, db_obj.featured_photo, obj_update_data.get("status", db_obj.status))
         obj_update_data['last_modified_by'] = user.id
         before = _snapshot(db_obj)
         chains = _get_retail_chains(db, chain_ids) if chain_ids is not None else None

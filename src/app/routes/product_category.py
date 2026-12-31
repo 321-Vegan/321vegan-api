@@ -276,9 +276,6 @@ def update_product_category(
             raise HTTPException(status_code=409, detail="Use the upload endpoint to replace the category image.")
         if "parent_category_id" in category_update.model_fields_set:
             parent_id = category_update.parent_category_id
-            if parent_id is None and category.parent_category_id is not None:
-                if db.query(Product.id).filter_by(category_id=id).first():
-                    raise HTTPException(status_code=409, detail="A subcategory assigned to products must keep a parent.")
             seen = {id}
             while parent_id is not None:
                 if parent_id in seen:
@@ -320,14 +317,14 @@ def _category_deletion_scope(db: Session, category_id: int, *, lock: bool = Fals
     category = db.get(ProductCategory, category_id, with_for_update=lock)
     if category is None:
         raise HTTPException(status_code=404, detail=f"Product category with id {category_id} not found.")
-    # Direct children become roots. Lock them on delete to prevent new assignments.
+    # Direct children become roots and keep their products. Lock them on delete so that their number stays the confirmed one.
     children = db.query(ProductCategory.id).filter_by(parent_category_id=category_id)
     if lock:
         children = children.order_by(ProductCategory.id).with_for_update()
-    child_ids = [child.id for child in children]
-    products = db.query(Product).filter(Product.category_id.in_([category_id, *child_ids]))
+    child_count = len(children.all())
+    products = db.query(Product).filter(Product.category_id == category_id)
     has_interesting = db.query(db.query(InterestingProduct.id).filter_by(category_id=category_id).exists()).scalar()
-    return category, len(child_ids), products, has_interesting
+    return category, child_count, products, has_interesting
 
 
 @router.get("/{id}/deletion-preview", response_model=ProductCategoryDeletionPreview,
