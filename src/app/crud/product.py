@@ -2,7 +2,7 @@ import enum
 import unicodedata
 from datetime import datetime, timezone
 from typing import List, Optional, Sequence, Tuple
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 from app.log import get_logger
 from app.crud.base import CRUDRepository
@@ -67,17 +67,24 @@ def _plain_words(term: str) -> list[str]:
 
 def catalog_missing_clause(missing: str):
     """
-    Builds a SQL clause finding the products filed in a category (the
-    alternatives) that still lack information.
+    Builds a SQL clause finding the alternatives (the vegan products filed in
+    a category) that still lack information.
 
     Parameters:
-        missing (str): "bio" (organic or not), "retail_chains" or "any" of the two.
+        missing (str): "bio" (organic or not), "retail_chains", or "any" of the
+            two or of the featured photo, which a product filed before it
+            became vegan may lack.
 
     Returns:
         The SQL clause.
     """
     lacks = {"bio": Product.is_bio.is_(None), "retail_chains": ~Product.retail_chains.any()}
-    return Product.category_id.is_not(None) & (or_(*lacks.values()) if missing == "any" else lacks[missing])
+    no_photo = func.coalesce(func.trim(Product.featured_photo), "") == ""
+    return and_(
+        Product.category_id.is_not(None),
+        Product.status == ProductStatus.VEGAN,
+        or_(no_photo, *lacks.values()) if missing == "any" else lacks[missing],
+    )
 
 
 class InvalidProductAssignment(ValueError):
@@ -87,10 +94,9 @@ class InvalidProductAssignment(ValueError):
 def _validate_category_assignment(
     db: Session, category_id: int, featured_photo: str | None, status: ProductStatus | str | None,
 ) -> None:
-    if status != ProductStatus.VEGAN:
-        raise InvalidProductAssignment("Only a vegan product can be assigned a product category.")
-    if not (featured_photo or "").strip():
-        raise InvalidProductAssignment("Upload a featured photo before assigning a product category.")
+    # Any product can have a category. A vegan one becomes an alternative, shown with its photo.
+    if status == ProductStatus.VEGAN and not (featured_photo or "").strip():
+        raise InvalidProductAssignment("Upload a featured photo before assigning a category to a vegan product.")
     category = db.execute(
         select(ProductCategory.id)
         .where(ProductCategory.id == category_id)

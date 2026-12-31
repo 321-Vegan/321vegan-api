@@ -28,7 +28,7 @@ class ProductBase(BaseModel):
     image: Optional[str] = None
     brand_answer: Optional[str] = None
     interesting_product_id: Optional[int] = None
-    category_id: Optional[int] = Field(None, description="Create the product uncategorized, upload its featured photo, then assign a Vegandex category ID, at any level. Send null to clear the category.")
+    category_id: Optional[int] = Field(None, description="A Vegandex category ID, at any level. A vegan product is then an alternative and needs a featured photo first: create it uncategorized, upload the photo, then assign the category. Send null to clear the category.")
     is_bio: Optional[bool] = None
     retail_chain_ids: list[int] = Field(default_factory=list)
 
@@ -146,7 +146,7 @@ class ProductFilters(BaseModel):
     category_id: Optional[int] = None
     is_bio: Optional[bool] = None
     retail_chain_id: Optional[int] = None
-    # The alternatives (products filed in a category) with something to fill in
+    # The alternatives (vegan products filed in a category) with something to fill in
     catalog_missing: Optional[Literal["bio", "retail_chains", "any"]] = None
     # A barcode, or words of the name and the brand: the results are ranked
     search: Optional[str] = None

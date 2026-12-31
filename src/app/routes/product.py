@@ -387,9 +387,14 @@ def create_product(
     Raises:
         HTTPException: If a product with same ean provided exists.
         HTTPException: If a brand provided does not exists.
+        HTTPException: If a category is provided by someone who isn't a contributor.
         HTTPException: If there is an error creating
             the product in the database.
     """
+    if product_create.category_id is not None and not (
+            isinstance(current_user_or_client, User)
+            and (current_user_or_client.is_admin() or current_user_or_client.has_role(UserRole.CONTRIBUTOR))):
+        raise HTTPException(status_code=403, detail="Only a contributor can assign a product category.")
     product_create = _with_allowed_state(
         product_create, ProductCreate, current_user_or_client)
     try:
@@ -630,7 +635,7 @@ def _upload_product_photo(db: Session, id: int, field: PhotoField, file: UploadF
 
 def _delete_product_photo(db: Session, id: int, field: PhotoField, user: User):
     product = _product_for_edit(db, id, user)
-    if field == "featured_photo" and product.category_id is not None:
+    if field == "featured_photo" and product.category_id is not None and product.status == ProductStatus.VEGAN:
         raise HTTPException(status_code=409, detail="Clear the product category before removing its featured photo.")
 
     try:

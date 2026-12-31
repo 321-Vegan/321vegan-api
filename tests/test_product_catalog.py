@@ -240,10 +240,11 @@ class ProductCatalogTests(unittest.TestCase):
             s3.delete_object.assert_not_called()
             self.assertEqual(client.delete(photo).status_code, 204)
 
-    def test_assignment_requires_a_featured_photo_and_works_at_any_level(self):
+    def test_an_alternative_requires_a_featured_photo_and_fits_any_level(self):
         client = self.catalog_client()
         category = {"category_id": self.category_id}
-        invalid = client.post("/products/", json={"ean": "001", **category, "featured_photo": "fake.webp"})
+        invalid = client.post("/products/", json={
+            "ean": "001", "status": "VEGAN", **category, "featured_photo": "fake.webp"})
         self.assertEqual(invalid.status_code, 400)
         product = client.post("/products/", json={"ean": "001", "image": "original.webp", "status": "VEGAN"}).json()
         path = f"/products/{product['id']}"
@@ -287,15 +288,35 @@ class ProductCatalogTests(unittest.TestCase):
         changed = client.put(path, json={"ean": "003", "category_id": self.category_id}).json()
         self.assertEqual(changed["state"], "WAITING_PUBLISH")
 
-    def test_only_a_vegan_product_can_be_assigned_a_category(self):
+    def test_a_product_that_is_not_vegan_has_a_category_without_being_an_alternative(self):
         client = self.catalog_client()
-        path = f"/products/{client.post('/products/', json={'ean': '001', 'status': 'NON_VEGAN'}).json()['id']}"
-        self.sql("UPDATE products SET featured_photo='milk.webp'")
         category = {"category_id": self.category_id}
-        self.assertEqual(client.put(path, json=category).status_code, 400)
-        self.assertEqual(client.put(path, json={"ean": "001", "status": "VEGAN", **category}).status_code, 200)
-        # The verdict can still change afterwards
-        self.assertEqual(client.put(path, json={"ean": "001", "status": "NON_VEGAN", **category}).status_code, 200)
+        body = {"ean": "001", "status": "NON_VEGAN", **category}
+        self.assertEqual(client.post("/products/", json=body, headers=self.reader_headers).status_code, 403)
+        created = client.post("/products/", json=body)
+        self.assertEqual(created.status_code, 201, created.text)
+        path = f"/products/{created.json()['id']}"
+        self.assertEqual(client.put(path, json={"category_id": None}).status_code, 200)
+        self.assertEqual(client.put(path, json=category).json()["category_id"], self.category_id)
+
+        def to_complete():
+            return client.get("/products/search", params={"catalog_missing": "any"}).json()["total"]
+
+        self.assertEqual(to_complete(), 0)
+        # Its featured photo isn't required, so it can be removed
+        self.sql("UPDATE products SET featured_photo='milk.webp'")
+        with patch.object(s3_file_manager, "s3_client"):
+            self.assertEqual(client.delete(path + "/featured-photo").status_code, 204)
+
+        # The verdict can change afterwards: the photo is then to be added
+        vegan = {"ean": "001", "status": "VEGAN", "is_bio": True, **category}
+        self.assertEqual(client.put(path, json=vegan).status_code, 200)
+        chain = client.post("/retail-chains/", json={"name": "Market"}).json()["id"]
+        self.assertEqual(client.put(path, json={"retail_chain_ids": [chain]}).status_code, 200)
+        self.assertEqual(to_complete(), 1)
+        self.sql("UPDATE products SET featured_photo='milk.webp'")
+        self.assertEqual(to_complete(), 0)
+        self.assertEqual(client.delete(path + "/featured-photo").status_code, 409)
 
     def test_search_by_barcode_or_words_of_the_name_and_brand(self):
         client = self.catalog_client()
@@ -320,7 +341,7 @@ class ProductCatalogTests(unittest.TestCase):
         chain = client.post("/retail-chains/", json={"name": "Market"}).json()["id"]
         for ean, bio, chains in (("1", None, []), ("2", True, []), ("3", None, [chain]), ("4", False, [chain]), ("5", None, [])):
             client.post("/products/", json={"ean": ean, "is_bio": bio, "retail_chain_ids": chains})
-        self.sql("UPDATE products SET category_id=%s, featured_photo='a.webp' WHERE ean <> '5'", (self.category_id,))
+        self.sql("UPDATE products SET category_id=%s, featured_photo='a.webp', status='VEGAN' WHERE ean <> '5'", (self.category_id,))
         for missing, eans in {"bio": {"1", "3"}, "retail_chains": {"1", "2"}, "any": {"1", "2", "3"}}.items():
             page = client.get("/products/search", params={"catalog_missing": missing}).json()
             self.assertEqual({p["ean"] for p in page["items"]}, eans, missing)
