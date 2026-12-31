@@ -289,9 +289,10 @@ class ShopCRUDRepository(CRUDRepository):
         the last sighting for that EAN are considered relevant (a sighting
         after a report proves restocking).
 
-        Products no longer in the Vegandex (deleted, or in an unpublished
-        category) are left out: the app only has their EAN to show. Their scans
-        and reports are kept, so they come back with the product.
+        Products not in the Vegandex (removed from it, even if still in the
+        products table, or in an unpublished category) are left out: the app
+        only has their EAN to show. Their scans and reports are kept, so they
+        come back if the product is added to the Vegandex again.
 
         Parameters:
             db (Session): The database session.

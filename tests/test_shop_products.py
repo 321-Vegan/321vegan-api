@@ -54,7 +54,7 @@ class ShopProductsTests(unittest.TestCase):
         self.assertEqual(self.eans(), ["1", "2"])
         self.assertEqual(self.eans(include_reported=False), ["1"])
 
-    def test_deleted_products_are_left_out_and_come_back_with_their_history(self):
+    def test_products_removed_from_the_vegandex_are_left_out_and_come_back_with_their_history(self):
         self.db.delete(self.scanned)
         self.db.delete(self.reported)
         self.db.commit()
