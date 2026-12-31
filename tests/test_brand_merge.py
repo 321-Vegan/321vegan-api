@@ -59,7 +59,7 @@ class BrandMergeTestCase(unittest.TestCase):
         return self.db.get(Brand, brand_id)
 
     def test_products_and_interesting_products_move_to_the_target(self):
-        category = ProductCategory(name="Milks")
+        category = ProductCategory(name="Milks", image="milks.png")
         self.db.add_all([
             category,
             Product(ean="1", name="Kept", brand=self.target),

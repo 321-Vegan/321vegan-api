@@ -1,8 +1,9 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from fastapi import Query
 from typing import List, Literal, Optional
 from app.schemas.brand import Brand
 from app.schemas.checking import CheckingOutForProduct
+from app.schemas.retail_chain import RetailChainOut
 from datetime import datetime, timezone
 
 
@@ -27,6 +28,9 @@ class ProductBase(BaseModel):
     image: Optional[str] = None
     brand_answer: Optional[str] = None
     interesting_product_id: Optional[int] = None
+    category_id: Optional[int] = Field(None, description="Create the product uncategorized, upload its featured photo, then assign a Vegandex category ID, at any level. Send null to clear the category.")
+    is_bio: Optional[bool] = None
+    retail_chain_ids: list[int] = Field(default_factory=list)
 
 
 class ProductCreate(ProductBase):
@@ -37,8 +41,22 @@ class ProductUpdate(ProductBase):
     pass
 
 
+class ProductCatalogUpdate(BaseModel, extra="forbid"):
+    """What the alternatives need about a product, edited without resubmitting its barcode."""
+    category_id: Optional[int] = None
+    is_bio: Optional[bool] = None
+    retail_chain_ids: list[int] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def require_a_field(self):
+        if not self.model_fields_set:
+            raise ValueError("Nothing to update")
+        return self
+
+
 class ProductFile(BaseModel):
     image: Optional[str] = None
+    featured_photo: Optional[str] = None
 
 
 class ProductBrandAnswerFile(BaseModel):
@@ -72,6 +90,10 @@ class ProductOut(BaseModel):
     last_requested_by: Optional[str] = None
     image: Optional[str] = None
     brand_answer: Optional[str] = None
+    category_id: Optional[int] = None
+    is_bio: Optional[bool] = None
+    featured_photo: Optional[str] = None
+    retail_chains: list[RetailChainOut] = Field(default_factory=list)
 
     class Config:
         from_attributes = True
@@ -121,6 +143,13 @@ class ProductOutCount(BaseModel):
 
 
 class ProductFilters(BaseModel):
+    category_id: Optional[int] = None
+    is_bio: Optional[bool] = None
+    retail_chain_id: Optional[int] = None
+    # The alternatives (products filed in a category) with something to fill in
+    catalog_missing: Optional[Literal["bio", "retail_chains", "any"]] = None
+    # A barcode, or words of the name and the brand: the results are ranked
+    search: Optional[str] = None
     ean: Optional[str] = None
     ean__ne: Optional[str] = None
     name: Optional[str] = None

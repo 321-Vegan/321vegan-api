@@ -3,14 +3,55 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 from sqlalchemy import func, distinct
 from app.crud.base import CRUDRepository
+from app.crud.retail_chain import retail_chain_crud
 from app.models.shop import Shop
 from app.models.scan_event import ScanEvent
 from app.models.product_not_found_report import ProductNotFoundReport
 from app.models.product_found_report import ProductFoundReport
 from app.geo import haversine_distance, bounding_box_deltas
+from app.schemas.shop import ShopCreate, ShopUpdate
 
 
 class ShopCRUDRepository(CRUDRepository):
+    def create(self, db: Session, obj_create: ShopCreate) -> Shop:
+        """
+        Creates a shop, linked to the retail chain its name belongs to.
+
+        Parameters:
+            db (Session): The database session.
+            obj_create (ShopCreate): The shop data.
+
+        Returns:
+            Shop: The created shop.
+        """
+        shop = Shop(
+            **obj_create.model_dump(exclude_none=True, exclude_unset=True),
+            retail_chain_id=retail_chain_crud.matcher(db)(obj_create.name),
+        )
+        db.add(shop)
+        db.commit()
+        db.refresh(shop)
+        return shop
+
+    def update(self, db: Session, db_obj: Shop, obj_update: ShopUpdate) -> Shop:
+        """
+        Updates a shop. A corrected name also corrects its retail chain, unless
+        the chain is given or was chosen by a moderator.
+
+        Parameters:
+            db (Session): The database session.
+            db_obj (Shop): The shop to update.
+            obj_update (ShopUpdate): The updated shop data.
+
+        Returns:
+            Shop: The updated shop.
+        """
+        if obj_update.name and "retail_chain_id" not in obj_update.model_fields_set:
+            match = retail_chain_crud.matcher(db)
+            if db_obj.retail_chain_id == match(db_obj.name):
+                db_obj.retail_chain_id = match(obj_update.name)
+        return super().update(db, db_obj, obj_update)
+
     def get_by_id(self, db: Session, id: int) -> Optional[Shop]:
         """
         Retrieves a (non soft-deleted) shop by its ID.

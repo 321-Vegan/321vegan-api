@@ -1,16 +1,20 @@
 import enum
+import unicodedata
 from datetime import datetime, timezone
 from typing import List, Optional, Sequence, Tuple
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, selectinload
 from app.log import get_logger
 from app.crud.base import CRUDRepository
+from app.crud.filters import buildQueryFilters
 from app.models.brand import Brand
-from app.models.product import Product
+from app.models.product import Product, ProductStatus
+from app.models.product_category import ProductCategory
 from app.models.product_edit import ProductEdit
 from app.models.product_lock import ProductLock
+from app.models.retail_chain import RetailChain
 from app.models.user import User
-from app.schemas.product import ProductCreate, ProductUpdate
+from app.schemas.product import ProductBrandAnswerFile, ProductCatalogUpdate, ProductCreate, ProductFile, ProductUpdate
 
 log = get_logger(__name__)
 
@@ -19,7 +23,7 @@ HISTORY_FIELDS = (
     "ean", "name", "description", "problem_description", "brand_id",
     "status", "product_type", "biodynamic", "state",
     "has_non_vegan_old_receipe", "image", "brand_answer",
-    "interesting_product_id", "date_deleted",
+    "interesting_product_id", "category_id", "is_bio", "featured_photo", "date_deleted",
 )
 
 # What a creation sets. A deleted product posted again takes them from the
@@ -27,7 +31,7 @@ HISTORY_FIELDS = (
 RESTORED_FIELDS = (
     "name", "description", "problem_description", "brand_id", "status",
     "product_type", "biodynamic", "state", "has_non_vegan_old_receipe",
-    "interesting_product_id", "created_from_off", "last_modified_by",
+    "interesting_product_id", "created_from_off", "last_modified_by", "category_id", "is_bio",
 )
 
 NOT_DELETED = Product.date_deleted.is_(None)
@@ -50,6 +54,62 @@ def _snapshot(product: Product) -> dict:
     return {field: _json_value(getattr(product, field)) for field in HISTORY_FIELDS}
 
 
+def _plain_text(column):
+    """The SQL text without case nor accents, compared to _plain_words()."""
+    text = func.replace(func.lower(column), "œ", "oe")
+    return func.translate(text, "àáâäãåçèéêëìíîïñòóôöõùúûüÿ’", "aaaaaaceeeeiiiinooooouuuuy'")
+
+
+def _plain_words(term: str) -> list[str]:
+    decomposed = unicodedata.normalize("NFKD", term.lower().replace("œ", "oe").replace("’", "'"))
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).split()
+
+
+def catalog_missing_clause(missing: str):
+    """
+    Builds a SQL clause finding the products filed in a category (the
+    alternatives) that still lack information.
+
+    Parameters:
+        missing (str): "bio" (organic or not), "retail_chains" or "any" of the two.
+
+    Returns:
+        The SQL clause.
+    """
+    lacks = {"bio": Product.is_bio.is_(None), "retail_chains": ~Product.retail_chains.any()}
+    return Product.category_id.is_not(None) & (or_(*lacks.values()) if missing == "any" else lacks[missing])
+
+
+class InvalidProductAssignment(ValueError):
+    pass
+
+
+def _validate_category_assignment(
+    db: Session, category_id: int, featured_photo: str | None, status: ProductStatus | str | None,
+) -> None:
+    if status != ProductStatus.VEGAN:
+        raise InvalidProductAssignment("Only a vegan product can be assigned a product category.")
+    if not (featured_photo or "").strip():
+        raise InvalidProductAssignment("Upload a featured photo before assigning a product category.")
+    category = db.execute(
+        select(ProductCategory.id)
+        .where(ProductCategory.id == category_id)
+        .with_for_update(read=True)
+    ).one_or_none()
+    if category is None:
+        raise InvalidProductAssignment(f"Unknown product category ID: {category_id}")
+
+
+def _get_retail_chains(db: Session, ids: list[int]) -> list[RetailChain]:
+    if not ids:
+        return []
+    chains = db.scalars(select(RetailChain).where(RetailChain.id.in_(ids)).order_by(RetailChain.id)).all()
+    missing = set(ids).difference(chain.id for chain in chains)
+    if missing:
+        raise InvalidProductAssignment(f"Unknown retail chain IDs: {sorted(missing)}")
+    return list(chains)
+
+
 def _brand_name(db: Session, brand_id: Optional[int]) -> Optional[str]:
     brand = db.get(Brand, brand_id) if brand_id is not None else None
     return brand.name if brand else None
@@ -64,7 +124,7 @@ def _add_history(
     history stays readable.
     """
     is_creation = not before
-    changed = [field for field in HISTORY_FIELDS
+    changed = [field for field in after
                if before.get(field) != after.get(field)]
     if not changed:
         return
@@ -137,7 +197,7 @@ class ProductCRUDRepository(CRUDRepository):
     """Products CRUD. Every read leaves soft-deleted products out."""
 
     def _query(self, db: Session):
-        return super()._query(db).filter(NOT_DELETED)
+        return super()._query(db).filter(NOT_DELETED).options(selectinload(Product.retail_chains))
 
     def count(self, db: Session, *args, **kwargs) -> int:
         return super().count(db, *args, date_deleted__isnull=True, **kwargs)
@@ -148,20 +208,42 @@ class ProductCRUDRepository(CRUDRepository):
     def get_by_id(self, db: Session, id: int) -> Optional[Product]:
         return self.get_one(db, self._model.id == id)
 
-    def get_many_ranked(
-        self,
-        db: Session,
-        search_field: str,
-        search_term: str,
-        skip: int = 0,
-        limit: int = 100,
-        clauses: Sequence = (),
-        **extra_filters,
+    def search(
+        self, db: Session, term: str, *, skip: int = 0, limit: int = 100, clauses: Sequence = (), **filters,
     ) -> Tuple[List[Product], int]:
-        return super().get_many_ranked(
-            db, search_field, search_term, skip=skip, limit=limit,
-            clauses=(*clauses, NOT_DELETED), **extra_filters,
-        )
+        """
+        Find products by barcode, or by words that are all in their name or
+        their brand's name, whatever the case and the accents. The names
+        starting with the term come first, then the shortest ones.
+
+        Parameters:
+            db (Session): The database session.
+            term (str): What the user typed.
+            skip (int): Number of records to skip.
+            limit (int): Maximum number of records to retrieve.
+            clauses (Sequence): Extra SQLAlchemy filter clauses.
+            **filters: Additional filters forwarded to buildQueryFilters.
+
+        Returns:
+            Tuple[List[Product], int]: The products of the page and the total count.
+        """
+        query = buildQueryFilters(Product, self._query(db), filters).filter(*clauses)
+        name = _plain_text(Product.name)
+        words = _plain_words(term)
+        digits = "".join(words)
+        order = ()
+        if digits.isdecimal() and len(digits) >= 6:
+            # A barcode may be stored with or without its leading zeros
+            query = query.filter(Product.ean.contains(digits.lstrip("0")))
+        else:
+            for word in words:
+                brands = select(Brand.id).where(_plain_text(Brand.name).contains(word, autoescape=True))
+                query = query.filter(or_(name.contains(word, autoescape=True), Product.brand_id.in_(brands)))
+            order = (name.startswith(" ".join(words), autoescape=True).desc().nulls_last(), func.length(Product.name))
+        return query.order_by(*order, Product.id).offset(skip).limit(limit).all(), query.count()
+
+    def get_for_update(self, db: Session, id: int) -> Optional[Product]:
+        return db.query(Product).filter(Product.id == id, NOT_DELETED).with_for_update().first()
 
     def get_product_by_ean(self, db: Session, ean: str) -> Optional[Product]:
         """
@@ -199,25 +281,31 @@ class ProductCRUDRepository(CRUDRepository):
         )
         obj_create_data = obj_create.model_dump(
             exclude_none=True, exclude_unset=True, exclude_defaults=True,
-            exclude={"user_id"}
+            exclude={"user_id", "retail_chain_ids"}
         )
         if user:
             obj_create_data['last_modified_by'] = user.id
         deleted = db.query(self._model).filter(
             self._model.ean == obj_create.ean,
             self._model.date_deleted.is_not(None),
-        ).first()
+        ).with_for_update().first()
+        if obj_create.category_id is not None:
+            _validate_category_assignment(
+                db, obj_create.category_id, deleted.featured_photo if deleted else None, obj_create.status)
+        chains = _get_retail_chains(db, obj_create.retail_chain_ids)
         if deleted is not None:
-            db_obj = self._restore(db, deleted, obj_create_data, user)
+            db_obj = self._restore(db, deleted, obj_create_data, chains, user)
         else:
-            db_obj = self._model(**obj_create_data)
+            db_obj = self._model(**obj_create_data, retail_chains=chains)
             db.add(db_obj)
-            # The creation is the first history entry. The column defaults
-            # aren't set yet: only what was given is recorded.
-            _add_history(db, db_obj, {}, {
+            # Only record supplied values before column defaults are applied.
+            initial = {
                 field: _json_value(obj_create_data[field])
                 for field in HISTORY_FIELDS if obj_create_data.get(field) is not None
-            }, user)
+            }
+            if chains:
+                initial["retail_chain_ids"] = [chain.id for chain in chains]
+            _add_history(db, db_obj, {}, initial, user)
 
         if user:
             user.nb_products_sent = (user.nb_products_sent or 0) + 1
@@ -229,7 +317,7 @@ class ProductCRUDRepository(CRUDRepository):
         return db_obj
 
     def _restore(
-        self, db: Session, product: Product, data: dict, user: User | None
+        self, db: Session, product: Product, data: dict, chains: list[RetailChain], user: User | None
     ) -> Product:
         """
         Bring a soft-deleted product back for a new post of its EAN, as if it
@@ -241,6 +329,7 @@ class ProductCRUDRepository(CRUDRepository):
             db (Session): The database session.
             product (Product): The soft-deleted product.
             data (dict): The posted values, as given to a creation.
+            chains (list[RetailChain]): The newly assigned retail chains.
             user (User | None): The author of the post.
 
         Returns:
@@ -255,7 +344,12 @@ class ProductCRUDRepository(CRUDRepository):
         product.date_deleted = None
         product.created_at = datetime.now()
         db.add(product)
-        _add_history(db, product, before, _snapshot(product), user)
+        after = _snapshot(product)
+        if chains:
+            product.retail_chains = chains
+            before["retail_chain_ids"] = []
+            after["retail_chain_ids"] = [chain.id for chain in chains]
+        _add_history(db, product, before, after, user)
         return product
 
     def soft_delete(self, db: Session, product: Product, user: User) -> Product:
@@ -276,9 +370,15 @@ class ProductCRUDRepository(CRUDRepository):
         before = _snapshot(product)
         product.date_deleted = datetime.now(timezone.utc)
         product.interesting_product_id = None
+        product.category_id = None
         product.last_modified_by = user.id
         db.add(product)
-        _add_history(db, product, before, _snapshot(product), user)
+        after = _snapshot(product)
+        if product.retail_chains:
+            before["retail_chain_ids"] = [chain.id for chain in product.retail_chains]
+            product.retail_chains = []
+            after["retail_chain_ids"] = []
+        _add_history(db, product, before, after, user)
         db.query(ProductLock).filter(
             ProductLock.product_id == product.id
         ).delete(synchronize_session=False)
@@ -290,9 +390,9 @@ class ProductCRUDRepository(CRUDRepository):
         self,
         db: Session,
         db_obj: Product,
-        obj_update: ProductUpdate,
+        obj_update: ProductUpdate | ProductCatalogUpdate | ProductFile | ProductBrandAnswerFile,
         user: User,
-        increment_modified: bool = True
+        increment_modified: bool = True,
     ) -> Product:
         """
         Updates a record in the database.
@@ -313,16 +413,25 @@ class ProductCRUDRepository(CRUDRepository):
             obj_update.model_dump(),
             user.id
         )
-        obj_update_data = obj_update.model_dump(
-            exclude_unset=True
-        )  # exclude_unset=True -
-        # do not update fields with None
+        obj_update_data = obj_update.model_dump(exclude_unset=True)
+        chain_ids = obj_update_data.pop("retail_chain_ids", None)
+        category_id = obj_update_data.get("category_id")
+        # Sent back unchanged with other edits: nothing is assigned
+        if category_id is not None and category_id != db_obj.category_id:
+            _validate_category_assignment(
+                db, category_id, db_obj.featured_photo, obj_update_data.get("status", db_obj.status))
         obj_update_data['last_modified_by'] = user.id
         before = _snapshot(db_obj)
+        chains = _get_retail_chains(db, chain_ids) if chain_ids is not None else None
         for field, value in obj_update_data.items():
             setattr(db_obj, field, value)
         db.add(db_obj)
-        _add_history(db, db_obj, before, _snapshot(db_obj), user)
+        after = _snapshot(db_obj)
+        if chains is not None:
+            before["retail_chain_ids"] = [chain.id for chain in db_obj.retail_chains]
+            db_obj.retail_chains = chains
+            after["retail_chain_ids"] = [chain.id for chain in chains]
+        _add_history(db, db_obj, before, after, user)
 
         if increment_modified:
             user.nb_products_modified = (
@@ -331,6 +440,15 @@ class ProductCRUDRepository(CRUDRepository):
         db.refresh(db_obj)
         db.refresh(user)
         return db_obj
+
+    def clear_categories(self, db: Session, products: list[Product], user: User) -> None:
+        """Record each reassignment within the caller's category deletion transaction."""
+        for product in products:
+            _add_history(db, product, {"category_id": product.category_id}, {"category_id": None}, user)
+            product.category_id = None
+            product.last_modified_by = user.id
+        if products:
+            user.nb_products_modified = func.coalesce(User.nb_products_modified, 0) + len(products)
 
     def get_history(self, db: Session, product_id: int) -> List[ProductEdit]:
         """

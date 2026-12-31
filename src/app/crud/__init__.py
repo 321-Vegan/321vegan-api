@@ -8,6 +8,7 @@ from app.crud.apiclient import apiclient_crud
 from app.crud.error_reports import error_report_crud
 from app.crud.checking import checking_crud
 from app.crud.product_category import product_category_crud
+from app.crud.retail_chain import retail_chain_crud
 from app.crud.interesting_product import interesting_product_crud
 from app.crud.scan_event import scan_event_crud
 from app.crud.partner import partner_crud
@@ -31,6 +32,7 @@ __all__ = [
     "error_report_crud",
     "checking_crud",
     "product_category_crud",
+    "retail_chain_crud",
     "interesting_product_crud",
     "scan_event_crud",
     "partner_crud",

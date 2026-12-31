@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 class ProductCategory(BaseModel):
     id: int
     name: str
+    is_published: bool
     category_tree: list[str] = []
     image: Optional[str] = None
 
@@ -17,18 +18,16 @@ class ProductCategoryBase(BaseModel):
     image: Optional[str] = None
 
 
-class ProductCategoryCreate(ProductCategoryBase):
-    pass
-
-
 class ProductCategoryUpdate(BaseModel):
+    is_published: bool = Field(default=False, description="Publish or unpublish this category. Omit to keep its current status.")
     name: Optional[str] = Field(None, min_length=1, max_length=255)
     parent_category_id: Optional[int] = None
-    image: Optional[str] = None
+    image: Optional[str] = Field(None, description="Current image path. Use the upload endpoint to replace it.")
 
 
 class ProductCategoryInDB(ProductCategoryBase):
     id: int
+    is_published: bool
     created_at: datetime
     updated_at: datetime
 
@@ -52,6 +51,12 @@ class ProductCategoryOutPaginated(BaseModel):
     page: int
     size: int
     pages: int
+
+
+class ProductCategoryDeletionPreview(BaseModel):
+    affected_product_count: int
+    child_category_count: int
+    has_interesting_products: bool
 
 
 class ProductCategoryFilters(BaseModel):

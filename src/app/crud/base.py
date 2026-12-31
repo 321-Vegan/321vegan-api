@@ -35,7 +35,7 @@ class CRUDRepository:
 
     def _query(self, db: Session):
         """
-        Base query used by list operations (get_all, get_many).
+        Base query used by list operations, including ranked searches.
         Override in subclasses to add loader options (eager loading).
 
         Parameters:
@@ -153,7 +153,7 @@ class CRUDRepository:
         """
         return db.query(self._model).filter(self._model.id == id).first()
 
-    def get_all(self, db: Session, *args, **kwargs) -> List[ORMModel]:
+    def get_all(self, db: Session, *args, clauses: Sequence = (), **kwargs) -> List[ORMModel]:
         """
         Retrieves all records from the database.
 
@@ -166,7 +166,7 @@ class CRUDRepository:
             "retrieving all records for %s",
             self._model.__name__
         )
-        return self._query(db).all()
+        return self._query(db).filter(*clauses).all()
 
     def get_many(
         self, db: Session, *args, skip: int = 0, limit: int = 100, order_by: str = 'created_at', descending: bool = False,
@@ -249,7 +249,7 @@ class CRUDRepository:
         Returns:
             Tuple[List[ORMModel], int]: Ranked records and total count.
         """
-        query = db.query(self._model)
+        query = self._query(db)
         if RELATION_SPLITTER in search_field:
             relation_field, search_field = search_field.split(RELATION_SPLITTER, 1)
             relationship = getattr(self._model, relation_field)

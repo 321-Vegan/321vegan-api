@@ -21,6 +21,7 @@ from app.routes import (
     user_router,
     brand_router,
     product_router,
+    retail_chain_router,
     cosmetic_router,
     additive_router,
     household_cleaner_router,
@@ -107,6 +108,7 @@ app.include_router(account_router, prefix="/me", tags=["account"])
 app.include_router(user_router, prefix="/users", tags=["user"])
 app.include_router(brand_router, prefix="/brands", tags=["brand"])
 app.include_router(product_router, prefix="/products", tags=["product"])
+app.include_router(retail_chain_router, prefix="/retail-chains", tags=["retail_chain"])
 app.include_router(cosmetic_router, prefix="/cosmetics", tags=["cosmetic"])
 app.include_router(additive_router, prefix="/additives", tags=["additive"])
 app.include_router(household_cleaner_router,

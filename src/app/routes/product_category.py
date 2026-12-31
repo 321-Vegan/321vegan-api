@@ -1,16 +1,18 @@
-from typing import Annotated, List, Optional, Tuple
+from pathlib import Path
+from typing import List, Optional, Tuple
 
-from fastapi import APIRouter, Body, Depends, HTTPException, UploadFile, status, File
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, Form, Depends, HTTPException, Query, UploadFile, status, File
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session, lazyload, load_only
 
 from app.routes.dependencies import get_current_active_user, get_current_active_user_or_client, get_pagination_params, get_sort_by_params, RoleChecker
-from app.crud import product_category_crud
+from app.routes.dependencies import include_unpublished_categories
+from app.crud.product_category import category_visibility_clauses
+from app.crud import product_category_crud, product_crud
 from app.database.db import get_db
 from app.log import get_logger
-from app.models import ProductCategory, User, product
-from app.schemas.interesting_product import InterestingProductUpdate
-from app.schemas.product_category import ProductCategoryCreate, ProductCategoryOut, ProductCategoryUpdate, ProductCategoryOutPaginated, ProductCategoryFilters
+from app.models import InterestingProduct, Product, ProductCategory, User
+from app.schemas.product_category import ProductCategoryDeletionPreview, ProductCategoryOut, ProductCategoryUpdate, ProductCategoryOutPaginated, ProductCategoryFilters
 from app.services.file_service import file_service
 
 log = get_logger(__name__)
@@ -24,7 +26,9 @@ router = APIRouter()
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(get_current_active_user_or_client)]
 )
-def fetch_all_product_categories(db: Session = Depends(get_db)) -> List[Optional[ProductCategoryOut]]:
+def fetch_all_product_categories(
+    db: Session = Depends(get_db), include_unpublished: bool = Depends(include_unpublished_categories),
+) -> List[Optional[ProductCategoryOut]]:
     """
     Fetch all product categories.
 
@@ -36,7 +40,7 @@ def fetch_all_product_categories(db: Session = Depends(get_db)) -> List[Optional
     Returns:
         List[Optional[ProductCategoryOut]]: The list of product categories fetched from the database.
     """
-    return product_category_crud.get_all(db)
+    return product_category_crud.get_all(db, clauses=category_visibility_clauses(ProductCategory.id, include_unpublished))
 
 
 @router.get(
@@ -49,7 +53,8 @@ def fetch_paginated_product_categories(
     db: Session = Depends(get_db),
     pagination_params: Tuple[int, int] = Depends(get_pagination_params),
     orderby_params: Tuple[str, bool] = Depends(get_sort_by_params),
-    filter_params: ProductCategoryFilters = Depends()
+    filter_params: ProductCategoryFilters = Depends(),
+    include_unpublished: bool = Depends(include_unpublished_categories),
 ) -> Optional[ProductCategoryOutPaginated]:
     """
     Fetch many product categories with pagination.
@@ -70,6 +75,7 @@ def fetch_paginated_product_categories(
         limit=size,
         order_by=sortby,
         descending=descending,
+        clauses=category_visibility_clauses(ProductCategory.id, include_unpublished),
         **filter_params.model_dump(exclude_none=True)
     )
     pages = (total + size - 1) // size
@@ -88,7 +94,9 @@ def fetch_paginated_product_categories(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(get_current_active_user_or_client)]
 )
-def fetch_root_categories(db: Session = Depends(get_db)) -> List[Optional[ProductCategoryOut]]:
+def fetch_root_categories(
+    db: Session = Depends(get_db), include_unpublished: bool = Depends(include_unpublished_categories),
+) -> List[Optional[ProductCategoryOut]]:
     """
     Fetch all root categories (categories without parent).
 
@@ -98,7 +106,7 @@ def fetch_root_categories(db: Session = Depends(get_db)) -> List[Optional[Produc
     Returns:
         List[Optional[ProductCategoryOut]]: The list of root categories.
     """
-    return product_category_crud.get_root_categories(db)
+    return product_category_crud.get_root_categories(db, include_unpublished=include_unpublished)
 
 
 @router.get(
@@ -107,7 +115,7 @@ def fetch_root_categories(db: Session = Depends(get_db)) -> List[Optional[Produc
     status_code=status.HTTP_200_OK,
 )
 def fetch_product_category_by_id(
-    id: int, db: Session = Depends(get_db)
+    id: int, db: Session = Depends(get_db), include_unpublished: bool = Depends(include_unpublished_categories),
 ) -> ProductCategoryOut:
     """
     Fetches a product category by its ID.
@@ -122,7 +130,8 @@ def fetch_product_category_by_id(
     Raises:
         HTTPException: If the product category is not found.
     """
-    category = product_category_crud.get_one(db, ProductCategory.id == id)
+    visibility = category_visibility_clauses(ProductCategory.id, include_unpublished)
+    category = product_category_crud.get_one(db, ProductCategory.id == id, *visibility)
     if category is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -138,7 +147,7 @@ def fetch_product_category_by_id(
     dependencies=[Depends(get_current_active_user_or_client)]
 )
 def fetch_category_children(
-    id: int, db: Session = Depends(get_db)
+    id: int, db: Session = Depends(get_db), include_unpublished: bool = Depends(include_unpublished_categories),
 ) -> List[Optional[ProductCategoryOut]]:
     """
     Fetches all child categories of a given category.
@@ -153,13 +162,36 @@ def fetch_category_children(
     Raises:
         HTTPException: If the parent category is not found.
     """
-    parent = product_category_crud.get_one(db, ProductCategory.id == id)
+    visibility = category_visibility_clauses(ProductCategory.id, include_unpublished)
+    parent = product_category_crud.get_one(db, ProductCategory.id == id, *visibility)
     if parent is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Product category with id {id} not found",
         )
-    return product_category_crud.get_children(db, id)
+    return product_category_crud.get_children(db, id, include_unpublished=include_unpublished)
+
+
+def _delete_unused_category_image(db: Session, path: str | None) -> None:
+    # Older category records could supply an existing image path in JSON.
+    if path and Path(path).parent == file_service.product_categories_dir:
+        if db.query(ProductCategory.id).filter_by(image=path).first() is None:
+            file_service.delete_image(path)
+
+
+def _save_category_with_image(db: Session, category: ProductCategory, file: UploadFile) -> ProductCategory:
+    old_path = category.image
+    new_path = file_service.save_category_image(file)
+    try:
+        category.image = new_path
+        db.add(category)
+        db.commit()
+    except Exception:
+        db.rollback()
+        file_service.delete_image(new_path)
+        raise
+    _delete_unused_category_image(db, old_path)
+    return category
 
 
 @router.post(
@@ -171,64 +203,35 @@ def fetch_category_children(
     dependencies=[Depends(RoleChecker(["contributor", "admin"]))]
 )
 def create_product_category(
-    category_create: Annotated[
-        ProductCategoryCreate,
-        Body(
-            examples=[
-                {
-                    "name": "Beverages",
-                    "parent_category_id": None,
-                }
-            ]
-        ),
-    ],
+    name: str = Form(..., min_length=1, max_length=255),
+    file: UploadFile = File(..., description="Category image (JPG, PNG or WebP, max 5 MB)"),
+    parent_category_id: int | None = Form(None),
+    is_published: bool = Form(False, description="Visible in the app when every parent is also published."),
     db: Session = Depends(get_db),
-    active_user: User = Depends(get_current_active_user),
 ):
-    """
-    Create a product category.
-
-    Parameters:
-        category_create (ProductCategoryCreate): The product category data to be created.
-        db (Session): The database session.
-        active_user (User): The current active user.
-
-    Returns:
-        ProductCategoryOut: The created product category.
-
-    Raises:
-        HTTPException: If the parent category does not exist.
-        HTTPException: If a category with the same name already exists.
-        HTTPException: If there is an error creating the category.
-    """
-
+    """Create a category with its image. Supply a parent ID to create a subcategory."""
+    if parent_category_id is not None and db.get(ProductCategory, parent_category_id) is None:
+        raise HTTPException(status_code=400, detail=f"Product category with id {parent_category_id} does not exist")
+    category = ProductCategory(name=name, parent_category_id=parent_category_id, is_published=is_published)
     try:
-        category = product_category_crud.create(
-            db, category_create
-        )
+        return _save_category_with_image(db, category, file)
     except IntegrityError as e:
         error_message = str(e.orig)
         if "unique constraint" in error_message.lower() and "name" in error_message.lower():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Product category with name {category_create.name} already exists",
+                detail=f"Product category with name {name} already exists",
             ) from e
         elif "foreign key constraint" in error_message.lower() and "parent_category_id" in error_message.lower():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Product category with id {category_create.parent_category_id} does not exist",
+                detail=f"Product category with id {parent_category_id} does not exist",
             ) from e
         else:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Data integrity error: {error_message}",
             ) from e
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Couldn't create product category. Error: {str(e)}",
-        ) from e
-    return category
 
 
 @router.put(
@@ -259,7 +262,7 @@ def update_product_category(
         HTTPException: If the product category does not exist.
         HTTPException: If there is an error updating the category.
     """
-    category = product_category_crud.get_one(db, ProductCategory.id == id)
+    category = db.get(ProductCategory, id, with_for_update=True)
     if category is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -267,22 +270,21 @@ def update_product_category(
         )
 
     try:
-        # Check if parent category exists if provided
-        if category_update.parent_category_id:
-            parent = product_category_crud.get_one(
-                db, ProductCategory.id == category_update.parent_category_id)
-            if not parent:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Parent category with id {category_update.parent_category_id} does not exist",
-                )
-
-            # Prevent circular reference
-            if category_update.parent_category_id == id:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="A category cannot be its own parent",
-                )
+        if not (category.image or "").strip():
+            raise HTTPException(status_code=409, detail="Upload an image before editing this category.")
+        if "image" in category_update.model_fields_set and category_update.image != category.image:
+            raise HTTPException(status_code=409, detail="Use the upload endpoint to replace the category image.")
+        if "parent_category_id" in category_update.model_fields_set:
+            parent_id = category_update.parent_category_id
+            seen = {id}
+            while parent_id is not None:
+                if parent_id in seen:
+                    raise HTTPException(status_code=400, detail="A category cannot be its own ancestor.")
+                seen.add(parent_id)
+                parent = db.get(ProductCategory, parent_id, with_for_update={"read": True})
+                if parent is None:
+                    raise HTTPException(status_code=400, detail=f"Parent category with id {parent_id} does not exist")
+                parent_id = parent.parent_category_id
 
         # Check if new name already exists (if name is being updated)
         if category_update.name and category_update.name != category.name:
@@ -311,46 +313,59 @@ def update_product_category(
     return category
 
 
-@router.delete("/{id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(RoleChecker(["contributor", "admin"]))])
+def _category_deletion_scope(db: Session, category_id: int, *, lock: bool = False):
+    category = db.get(ProductCategory, category_id, with_for_update=lock)
+    if category is None:
+        raise HTTPException(status_code=404, detail=f"Product category with id {category_id} not found.")
+    # Direct children become roots and keep their products. Lock them on delete so that their number stays the confirmed one.
+    children = db.query(ProductCategory.id).filter_by(parent_category_id=category_id)
+    if lock:
+        children = children.order_by(ProductCategory.id).with_for_update()
+    child_count = len(children.all())
+    products = db.query(Product).filter(Product.category_id == category_id)
+    has_interesting = db.query(db.query(InterestingProduct.id).filter_by(category_id=category_id).exists()).scalar()
+    return category, child_count, products, has_interesting
+
+
+@router.get("/{id}/deletion-preview", response_model=ProductCategoryDeletionPreview,
+            dependencies=[Depends(RoleChecker(["admin"]))])
+def preview_product_category_deletion(id: int, db: Session = Depends(get_db)):
+    _, child_count, products, has_interesting = _category_deletion_scope(db, id)
+    return ProductCategoryDeletionPreview(affected_product_count=products.count(), child_category_count=child_count,
+                                         has_interesting_products=has_interesting)
+
+
+@router.delete("/{id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(RoleChecker(["admin"]))])
 def delete_product_category(
     id: int,
+    expected_product_count: int = Query(0, ge=0, description="Number of regular products confirmed for uncategorization."),
+    expected_child_count: int | None = Query(None, ge=0, description="Number of direct children shown in the preview."),
     db: Session = Depends(get_db),
     active_user: User = Depends(get_current_active_user),
 ):
-    """
-    Deletes a product category by its ID.
-
-    Parameters:
-        id (int): The ID of the product category to delete.
-        db (Session): The database session.
-        active_user (User): The current active user.
-
-    Raises:
-        HTTPException: If the product category is not found.
-        HTTPException: If there is an error while deleting the category.
-    """
-    category = product_category_crud.get_one(db, ProductCategory.id == id)
-    if category is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Product category with id {id} not found. Cannot delete.",
-        )
-    if category.nb_interesting_products > 0:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Product category with name {category.name} currently used by at least one product",
-        )
+    """Delete this category and clear the confirmed regular product assignments in one transaction."""
     try:
+        category, child_count, products, has_interesting = _category_deletion_scope(db, id, lock=True)
+        if has_interesting:
+            raise HTTPException(status_code=409, detail="Reassign this category's interesting products before deletion.")
+        # A concurrent editor may already hold a product lock while waiting on a category.
+        affected = (products.options(lazyload("*"), load_only(Product.id, Product.category_id))
+                    .order_by(Product.id).with_for_update(nowait=True).all())
+        if len(affected) != expected_product_count or (expected_child_count is not None and child_count != expected_child_count):
+            raise HTTPException(status_code=409, detail="Review the current category deletion preview before confirming.")
         image_path = category.image
+        product_crud.clear_categories(db, affected, active_user)
+        db.flush()
         product_category_crud.delete(db, category)
-        # Delete the physical file if it exists
-        if image_path:
-            file_service.delete_image(image_path)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Couldn't delete product category with id {id}. Error: {str(e)}",
-        ) from e
+    except OperationalError as e:
+        db.rollback()
+        if e.orig.pgcode in ("55P03", "40P01"):  # lock unavailable or deadlock
+            raise HTTPException(status_code=409, detail="Category assignments are being edited. Review the preview again.") from e
+        raise
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Product category is still in use") from e
+    _delete_unused_category_image(db, image_path)
 
 
 @router.post("/{category_id}/upload-image", response_model=ProductCategoryOut, status_code=status.HTTP_200_OK, dependencies=[Depends(RoleChecker(["contributor", "admin"]))])
@@ -361,75 +376,17 @@ def upload_product_category_image(
     file: UploadFile = File(...,
                             description="Category image (JPG, PNG, WebP max 5MB)")
 ):
-    """
-    Upload an image for a product category.
-
-    - **category_id**: ID of the product category
-    - **file**: Image file (JPG, PNG, WebP, max 5MB)
-
-    The file will be saved in `/uploads/product_categories/` and the path will be updated in the database.
-    """
-    # Check if the product exists
-    category = product_category_crud.get_one(
-        db, ProductCategory.id == category_id)
-    if not category:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Product category with id {category_id} not found"
-        )
-
-    try:
-        # Save the file and get the path
-        image_path = file_service.save_image(
-            category, file_service.product_categories_dir, file)
-
-        # Update the product with the new image path
-        category_update = ProductCategoryUpdate(image=image_path)
-        updated_category = product_category_crud.update(
-            db, category, category_update)
-
-        return updated_category
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error uploading image: {str(e)}"
-        ) from e
+    """Replace a category image, or supply the first image for an existing category."""
+    category = db.get(ProductCategory, category_id, with_for_update=True)
+    if category is None:
+        raise HTTPException(status_code=404, detail=f"Product category with id {category_id} not found")
+    return _save_category_with_image(db, category, file)
 
 
-@router.delete("/{category_id}/image", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(RoleChecker(["contributor", "admin"]))])
-def delete_product_category_image(
-    *,
-    db: Session = Depends(get_db),
-    category_id: int
-):
-    """
-    Delete the image of an interesting product.
-
-    - **category_id**: ID of the interesting product
-    """
-    # Check if the product exists
-    category = product_category_crud.get_one(
-        db, ProductCategory.id == category_id)
-    if not category:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Product category with id {category_id} not found"
-        )
-
-    try:
-        # Delete the physical file if it exists
-        if category.image:
-            file_service.delete_image(category.image)
-
-        # Update the product to remove the image path
-        category_update = ProductCategoryUpdate(image=None)
-        product_category_crud.update(db, category, category_update)
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error deleting image: {str(e)}"
-        ) from e
+@router.delete("/{category_id}/image", status_code=409, deprecated=True,
+               dependencies=[Depends(RoleChecker(["contributor", "admin"]))])
+def delete_product_category_image(category_id: int, db: Session = Depends(get_db)):
+    """Category images are required. Use the upload endpoint to replace one."""
+    if db.get(ProductCategory, category_id) is None:
+        raise HTTPException(status_code=404, detail=f"Product category with id {category_id} not found")
+    raise HTTPException(status_code=409, detail="A category image is required. Upload a replacement image.")

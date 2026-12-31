@@ -19,6 +19,7 @@ from app.models import (
     ProductCategory, ProductEdit, ProductLock, User,
 )
 from app.models.product import ProductState, ProductStatus, ProductType
+from app.models.retail_chain import RetailChain, product_retail_chains
 from app.routes.export import export_products_to_sqlite
 from app.routes.product import (
     create_product, delete_product, fetch_product_by_ean, fetch_product_by_id,
@@ -60,6 +61,7 @@ class ProductSoftDeleteTestCase(unittest.TestCase):
                 User.__table__, Brand.__table__, ProductCategory.__table__,
                 InterestingProduct.__table__, Product.__table__, Checking.__table__,
                 ProductEdit.__table__, ProductLock.__table__, ErrorReport.__table__,
+                RetailChain.__table__, product_retail_chains,
             ])
         self.db = Session(engine)
         self.addCleanup(self.db.close)
@@ -68,11 +70,13 @@ class ProductSoftDeleteTestCase(unittest.TestCase):
         self.submitter = User(nickname="submitter", email="s@test", password="x",
                               nb_products_sent=0)
         self.brand = Brand(name="Brand")
-        category = ProductCategory(name="Category")
+        category = ProductCategory(name="Category", image="category.png")
         self.interesting = InterestingProduct(ean="1", name="Interesting", category=category)
         self.product = Product(
             ean="1", name="Old name", brand=self.brand, problem_description="Old problem",
             state=ProductState.PUBLISHED, status=ProductStatus.VEGAN,
+            category=ProductCategory(name="Milk", parent=category, image="milk.png"),
+            featured_photo="featured.webp", is_bio=True, retail_chains=[RetailChain(name="Market")],
             product_type=ProductType.COSMETIC, biodynamic=True,
             has_non_vegan_old_receipe=True, image="old.jpg", brand_answer="answer.jpg",
             interesting_product=self.interesting, created_at=datetime(2024, 1, 1),
@@ -107,6 +111,8 @@ class ProductSoftDeleteTestCase(unittest.TestCase):
         self.assertIsNotNone(product.date_deleted)
         self.assertEqual(product.name, "Old name")
         self.assertEqual(product.image, "old.jpg")
+        self.assertIsNone(product.category_id)
+        self.assertEqual(product.retail_chains, [])
         self.assertEqual(product.last_modified_by, self.contributor.id)
 
     def test_delete_is_in_the_history(self):
@@ -169,6 +175,7 @@ class ProductSoftDeleteTestCase(unittest.TestCase):
         self.assertEqual(product.state, ProductState.CREATED)
         self.assertEqual(product.product_type, ProductType.FOOD)
         self.assertFalse(product.biodynamic)
+        self.assertIsNone(product.is_bio)
         self.assertIsNone(product.brand_id)
         self.assertIsNone(product.problem_description)
         self.assertIsNone(product.has_non_vegan_old_receipe)
@@ -176,6 +183,7 @@ class ProductSoftDeleteTestCase(unittest.TestCase):
         self.assertGreater(product.created_at, datetime.now() - timedelta(minutes=1))
         # Its photos are kept
         self.assertEqual(product.image, "old.jpg")
+        self.assertEqual(product.featured_photo, "featured.webp")
         self.assertEqual(product.brand_answer, "answer.jpg")
         self.assertEqual(self.submitter.nb_products_sent, 1)
         self.assertEqual(fetch_product_by_ean("1", db=self.db, caller=ApiClient()).id, product.id)

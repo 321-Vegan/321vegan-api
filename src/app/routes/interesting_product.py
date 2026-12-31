@@ -1,11 +1,15 @@
 from typing import Annotated, List, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, status, Query, File, UploadFile
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.routes.dependencies import get_current_active_user, get_current_active_user_or_client, get_pagination_params, get_sort_by_params, RoleChecker
-from app.crud import interesting_product_crud, product_category_crud, product_crud
+from app.routes.dependencies import include_unpublished_categories
+from app.crud import interesting_product_crud, product_crud
+from app.crud.product_category import category_visibility_clauses
+from app.models.product_category import vegandex_cache_revision
 from app.database.db import get_db
 from app.log import get_logger
 from app.models import InterestingProduct, User, Product
@@ -23,12 +27,18 @@ router = APIRouter()
 _interesting_products_cache = TTLCache(ttl_seconds=3600)
 
 
+def _cached_list(db: Session, key, compute):
+    revision = db.execute(select(vegandex_cache_revision.c.revision)).scalar_one()
+    return _interesting_products_cache.get_or_set(key, compute, revision=revision)
+
+
 @router.get(
     "/", response_model=List[Optional[InterestingProductOut]], status_code=status.HTTP_200_OK
 )
 def fetch_all_interesting_products(
     db: Session = Depends(get_db),
-    current_user_or_client=Depends(get_current_active_user_or_client)
+    current_user_or_client=Depends(get_current_active_user_or_client),
+    include_unpublished: bool = Depends(include_unpublished_categories),
 ) -> List[Optional[InterestingProductOut]]:
     """
     Fetch all interesting products.
@@ -42,10 +52,12 @@ def fetch_all_interesting_products(
         List[Optional[InterestingProductOut]]: The list of interesting products fetched from the database.
     """
     def compute():
-        products = interesting_product_crud.get_all(db)
+        products = interesting_product_crud.get_all(
+            db, clauses=category_visibility_clauses(InterestingProduct.category_id, include_unpublished)
+        )
         return [InterestingProductOut.model_validate(p, from_attributes=True) for p in products]
 
-    return _interesting_products_cache.get_or_set("all", compute)
+    return _cached_list(db, ("all", include_unpublished), compute)
 
 
 @router.get(
@@ -56,7 +68,8 @@ def fetch_paginated_interesting_products(
     pagination_params: Tuple[int, int] = Depends(get_pagination_params),
     orderby_params: Tuple[str, bool] = Depends(get_sort_by_params),
     filter_params: InterestingProductFilters = Depends(),
-    current_user_or_client=Depends(get_current_active_user_or_client)
+    current_user_or_client=Depends(get_current_active_user_or_client),
+    include_unpublished: bool = Depends(include_unpublished_categories),
 ) -> Optional[InterestingProductOutPaginated]:
     """
     Fetch many interesting products with pagination and filters.
@@ -73,7 +86,7 @@ def fetch_paginated_interesting_products(
     page, size = pagination_params
     sortby, descending = orderby_params
     filters = filter_params.model_dump(exclude_none=True)
-    cache_key = (page, size, sortby, descending, tuple(sorted(filters.items())))
+    cache_key = (include_unpublished, page, size, sortby, descending, tuple(sorted(filters.items())))
 
     def compute():
         products, total = interesting_product_crud.get_many(
@@ -82,6 +95,7 @@ def fetch_paginated_interesting_products(
             limit=size,
             order_by=sortby,
             descending=descending,
+            clauses=category_visibility_clauses(InterestingProduct.category_id, include_unpublished),
             **filters
         )
         pages = (total + size - 1) // size
@@ -93,7 +107,7 @@ def fetch_paginated_interesting_products(
             pages=pages
         )
 
-    return _interesting_products_cache.get_or_set(cache_key, compute)
+    return _cached_list(db, cache_key, compute)
 
 
 @router.get(
@@ -104,7 +118,8 @@ def fetch_paginated_interesting_products(
 def fetch_interesting_product_by_ean(
     ean: str,
     db: Session = Depends(get_db),
-    current_user_or_client=Depends(get_current_active_user_or_client)
+    current_user_or_client=Depends(get_current_active_user_or_client),
+    include_unpublished: bool = Depends(include_unpublished_categories),
 ) -> InterestingProductOut:
     """
     Fetches an interesting product by its EAN.
@@ -119,7 +134,8 @@ def fetch_interesting_product_by_ean(
     Raises:
         HTTPException: If the interesting product is not found.
     """
-    product = interesting_product_crud.get_by_ean(db, ean)
+    visibility = category_visibility_clauses(InterestingProduct.category_id, include_unpublished)
+    product = interesting_product_crud.get_by_ean(db, ean, *visibility)
     if product is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -136,7 +152,8 @@ def fetch_interesting_product_by_ean(
 def fetch_interesting_product_by_id(
     id: int,
     db: Session = Depends(get_db),
-    current_user_or_client=Depends(get_current_active_user_or_client)
+    current_user_or_client=Depends(get_current_active_user_or_client),
+    include_unpublished: bool = Depends(include_unpublished_categories),
 ) -> InterestingProductOut:
     """
     Fetches an interesting product by its ID.
@@ -151,7 +168,8 @@ def fetch_interesting_product_by_id(
     Raises:
         HTTPException: If the interesting product is not found.
     """
-    product = interesting_product_crud.get_one(db, InterestingProduct.id == id)
+    visibility = category_visibility_clauses(InterestingProduct.category_id, include_unpublished)
+    product = interesting_product_crud.get_one(db, InterestingProduct.id == id, *visibility)
     if product is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

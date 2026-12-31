@@ -26,6 +26,9 @@ class Shop(Base):
     # node or way (relation not searched)
     osm_type = Column(String, nullable=True)
     shop_type = Column(String, nullable=True)  # supermarket, convenience, ...
+    # Set from the name when the shop is created, can be changed by a moderator
+    retail_chain_id = Column(Integer, ForeignKey(
+        "retail_chains.id", ondelete="SET NULL"), nullable=True, index=True)
     # null = created automatically (e.g. via Overpass API), set = manually created by a user
     created_by = Column(Integer, ForeignKey(
         "users.id", ondelete="SET NULL"), nullable=True, index=True)

@@ -432,3 +432,16 @@ class RoleChecker:
                 status_code=status.HTTP_403_FORBIDDEN,
                 details="The user does not have enough privileges",
             )
+
+
+def include_unpublished_categories(
+    include_unpublished: bool = Query(False, description="Include draft categories and their contents (contributors and above)."),
+    token: TokenPayload | None = Depends(get_optional_token),
+    db: Session = Depends(get_db),
+) -> bool:
+    if include_unpublished:
+        if token is None:
+            raise HTTPException(status_code=403, detail="Sign in as a contributor to view unpublished categories.")
+        user = get_current_active_user(get_current_user(db, token))
+        RoleChecker(["contributor"])(user)
+    return include_unpublished

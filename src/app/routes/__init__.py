@@ -3,6 +3,7 @@ from app.routes.account import router as account_router
 from app.routes.user import router as user_router
 from app.routes.brand import router as brand_router
 from app.routes.product import router as product_router
+from app.routes.retail_chain import router as retail_chain_router
 from app.routes.cosmetic import router as cosmetic_router
 from app.routes.additive import router as additive_router
 from app.routes.household_cleaner import router as household_cleaner_router
@@ -44,6 +45,7 @@ __all__ = [
     "user_router",
     "brand_router",
     "product_router",
+    "retail_chain_router",
     "cosmetic_router",
     "additive_router",
     "household_cleaner_router",

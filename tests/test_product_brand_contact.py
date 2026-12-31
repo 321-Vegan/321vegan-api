@@ -1,7 +1,7 @@
 """Tests for the `brand_contact` filter of the product search."""
 import unittest
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -9,6 +9,7 @@ from app.crud import product_crud
 from app.crud.product import brand_contact_clause
 from app.database.base_class import Base
 from app.models import Brand, Checking, InterestingProduct, Product, ProductCategory, User
+from app.models.retail_chain import RetailChain, product_retail_chains
 
 
 def _levenshtein(a, b):
@@ -38,6 +39,7 @@ class BrandContactFilterTestCase(unittest.TestCase):
             Base.metadata.create_all(connection, tables=[
                 User.__table__, Brand.__table__, ProductCategory.__table__,
                 InterestingProduct.__table__, Product.__table__, Checking.__table__,
+                RetailChain.__table__, product_retail_chains,
             ])
         self.db = Session(engine)
         self.addCleanup(self.db.close)
@@ -93,6 +95,7 @@ class BrandContactFilterTestCase(unittest.TestCase):
         )
         self.assertEqual([product.ean for product in products], ["2"])
         self.assertEqual(total, 1)
+        self.assertNotIn("retail_chains", inspect(products[0]).unloaded)
 
         products, total = product_crud.get_many_ranked(
             self.db, "brand___name", "label", limit=100, clauses=[brand_contact_clause("none")],

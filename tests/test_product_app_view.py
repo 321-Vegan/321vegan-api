@@ -8,6 +8,7 @@ from sqlalchemy.pool import StaticPool
 from app.database.base_class import Base
 from app.models import ApiClient, Brand, Checking, InterestingProduct, Product, ProductCategory, User
 from app.models.product import ProductState, ProductStatus
+from app.models.retail_chain import RetailChain, product_retail_chains
 from app.routes.export import EXPORTED_STATES, export_status
 from app.routes.product import fetch_product_by_ean
 
@@ -22,6 +23,7 @@ class ProductAppViewTestCase(unittest.TestCase):
             Base.metadata.create_all(connection, tables=[
                 User.__table__, Brand.__table__, ProductCategory.__table__,
                 InterestingProduct.__table__, Product.__table__, Checking.__table__,
+                RetailChain.__table__, product_retail_chains,
             ])
         self.db = Session(engine)
         self.addCleanup(self.db.close)
